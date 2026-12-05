@@ -1989,6 +1989,7 @@ private struct MissionCatalog: View {
         let state: MissionStatus
     }
 
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var board: Board = .daily
 
     init(session: SessionModel, player: Player, marked: Binding<Set<String>>, points: Binding<Int>) {
@@ -2035,7 +2036,11 @@ private struct MissionCatalog: View {
                 .background(glass.opacity(0.65), in: RoundedRectangle(cornerRadius: 16))
 
                 progress(total: missions.count, complete: complete, tested: tested, daily: daily)
-                ForEach(missions) { mission in missionCard(mission, period: period) }
+                let column = GridItem(typeSize.isAccessibilitySize ? .flexible() : .adaptive(minimum: 150),
+                                      spacing: 12, alignment: .top)
+                LazyVGrid(columns: [column], spacing: 12) {
+                    ForEach(missions) { mission in missionCard(mission, period: period) }
+                }
 
                 if let error = session.error {
                     Text(error).font(nunito(13)).foregroundStyle(rose)
@@ -2136,72 +2141,143 @@ private struct MissionCatalog: View {
     private func missionCard(_ mission: Mission, period: String) -> some View {
         let key = period + "-" + mission.id
         let simulated = marked.contains(key)
-        let complete = mission.state == .complete
+        let art = MissionArtwork.forMission(mission.id)
 
-        return Card(radius: 20) {
-            HStack(alignment: .top, spacing: 11) {
-                Glyph(missionIcon(mission.id), 19, complete ? mint : purple)
-                    .frame(width: 36, height: 36)
-                    .background(complete ? mint.opacity(0.13) : lilac.opacity(0.70),
-                                in: RoundedRectangle(cornerRadius: 11))
-
-                VStack(alignment: .leading, spacing: 5) {
+        return Card(radius: 21) {
+            VStack(alignment: .leading, spacing: 0) {
+                art
+                VStack(alignment: .leading, spacing: 7) {
                     Text(mission.title)
-                        .font(nunito(16, "Black")).foregroundStyle(ink)
+                        .font(nunito(15, "Black")).foregroundStyle(ink)
                         .fixedSize(horizontal: false, vertical: true)
                     Text(mission.detail)
-                        .font(nunito(13, "Regular")).foregroundStyle(slate)
+                        .font(nunito(12, "Regular")).foregroundStyle(slate)
                         .fixedSize(horizontal: false, vertical: true)
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 8) { missionStatus(mission); missionReward(mission.points) }
-                        VStack(alignment: .leading, spacing: 4) { missionStatus(mission); missionReward(mission.points) }
-                    }
+                    Text(mission.state.title)
+                        .font(nunito(11, "Bold")).foregroundStyle(slate)
+                    Text("+\(mission.points) pts")
+                        .font(nunito(13, "Black")).foregroundStyle(purple)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(lilac.opacity(0.68), in: Capsule())
+                        .accessibilityLabel("\(mission.points) puntos de ranking")
                     if simulated {
-                        Label("Simulación completada", systemImage: "checkmark")
-                            .font(nunito(13, "Bold")).foregroundStyle(purple)
-                            .padding(.top, 3)
+                        Label("Simulado", systemImage: "checkmark")
+                            .font(nunito(13, "Black")).foregroundStyle(purple)
+                            .frame(minHeight: 44)
                     } else {
                         Button {
                             if marked.insert(key).inserted { points += mission.points }
                         } label: {
-                            Text("Simular finalización").font(nunito(13, "Black")).foregroundStyle(purple)
+                            Text("Simular").font(nunito(13, "Black")).foregroundStyle(purple)
                                 .frame(minHeight: 44, alignment: .leading)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Simular finalización de \(mission.title)")
                         .accessibilityHint("Suma puntos de prueba")
                     }
                 }
+                .padding(.horizontal, 12)
+                .padding(.top, 10)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(14)
+            .padding(4)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
+}
 
-    private func missionStatus(_ mission: Mission) -> some View {
-        Text(mission.state.title)
-            .font(nunito(12)).foregroundStyle(slate)
-    }
+private struct MissionArtwork: View {
+    private enum Palette {
+        case violet, warm, teal
 
-    private func missionReward(_ points: Int) -> some View {
-        Text("+\(points) pts")
-            .font(nunito(12, "Black")).foregroundStyle(purple)
-            .accessibilityLabel("\(points) puntos de ranking")
-    }
-
-    private func missionIcon(_ id: String) -> String {
-        switch id {
-        case "D01": return "chart"
-        case "D02": return "paddle"
-        case "D04": return "activity"
-        case "D08", "D11": return "users"
-        case "D09": return "clock"
-        case "D10": return "trophy"
-        case "H01": return "lock"
-        case "H02": return "target"
-        default: return "medal"
+        var ink: Color {
+            switch self {
+            case .violet: return purple
+            case .warm: return Color(red: 0.68, green: 0.31, blue: 0.20)
+            case .teal: return Color(red: 0.05, green: 0.47, blue: 0.38)
+            }
         }
+
+        var paper: Color {
+            switch self {
+            case .violet: return lilac
+            case .warm: return peach
+            case .teal: return Color(red: 0.86, green: 0.96, blue: 0.93)
+            }
+        }
+    }
+
+    private enum Motif { case court, award, motion }
+
+    private let main: String
+    private let badge: String
+    private let palette: Palette
+    private let motif: Motif
+
+    static func forMission(_ id: String) -> Self {
+        switch id {
+        case "D01": return Self(main: "paddle", badge: "chart", palette: .violet, motif: .court)
+        case "D02": return Self(main: "users", badge: "paddle", palette: .teal, motif: .court)
+        case "D04": return Self(main: "clock", badge: "bolt", palette: .warm, motif: .motion)
+        case "D08": return Self(main: "user", badge: "star", palette: .teal, motif: .motion)
+        case "D09": return Self(main: "calendarCheck", badge: "paddle", palette: .violet, motif: .court)
+        case "D10": return Self(main: "trophy", badge: "star", palette: .warm, motif: .award)
+        case "D11": return Self(main: "swords", badge: "users", palette: .violet, motif: .court)
+        case "H01": return Self(main: "phone", badge: "lock", palette: .teal, motif: .motion)
+        case "H02": return Self(main: "target", badge: "paddle", palette: .violet, motif: .motion)
+        default: return Self(main: "medal", badge: "paddle", palette: .warm, motif: .award)
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            LinearGradient(colors: [.white, palette.paper], startPoint: .topLeading, endPoint: .bottomTrailing)
+            Canvas { context, size in
+                let center = CGPoint(x: size.width / 2, y: 52)
+                var marks = Path()
+                switch motif {
+                case .court:
+                    let court = CGRect(x: center.x - 64, y: 21, width: 128, height: 62)
+                    marks.addRoundedRect(in: court, cornerSize: CGSize(width: 6, height: 6))
+                    marks.addRect(court.insetBy(dx: 10, dy: 8))
+                    marks.move(to: CGPoint(x: court.midX, y: court.minY))
+                    marks.addLine(to: CGPoint(x: court.midX, y: court.maxY))
+                case .award:
+                    for radius in [CGFloat(40), 49] {
+                        marks.addEllipse(in: CGRect(x: center.x - radius, y: center.y - radius,
+                                                   width: radius * 2, height: radius * 2))
+                    }
+                case .motion:
+                    for index in 0..<3 {
+                        let y = 31.0 + CGFloat(index) * 12
+                        marks.move(to: CGPoint(x: center.x - 57 + CGFloat(index) * 4, y: y + 9))
+                        marks.addLine(to: CGPoint(x: center.x + 57 - CGFloat(index) * 4, y: y - 9))
+                    }
+                }
+                context.stroke(marks, with: .color(palette.ink.opacity(0.23)), lineWidth: 1)
+            }
+
+            Circle().fill(Color.white.opacity(0.84))
+                .frame(width: 64, height: 64)
+                .overlay { Circle().strokeBorder(palette.ink.opacity(0.18), lineWidth: 1) }
+            if main == "phone" {
+                Image(systemName: "iphone")
+                    .font(.system(size: 33, weight: .medium))
+                    .foregroundStyle(palette.ink)
+            } else {
+                Glyph(main, 37, palette.ink)
+            }
+            Glyph(badge, 16, palette.ink)
+                .frame(width: 29, height: 29)
+                .background(.white, in: Circle())
+                .overlay { Circle().strokeBorder(palette.ink.opacity(0.20), lineWidth: 1) }
+                .offset(x: 34, y: 23)
+        }
+        .frame(height: 104)
+        .frame(maxWidth: .infinity)
+        .clipShape(RoundedRectangle(cornerRadius: 17))
+        .accessibilityHidden(true)
     }
 }
 
