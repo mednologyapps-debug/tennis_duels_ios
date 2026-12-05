@@ -663,6 +663,7 @@ private struct Dashboard: View {
     @State private var duelTab: DuelGroup?
     @State private var reporting: Duel?
     @State private var challengeMode = false
+    @State private var missionRanked: Bool?
     @State private var sentDate: Date?
     @State private var decision: DuelDecision?
     @State private var progressionPage: ProgressionPage?
@@ -715,9 +716,8 @@ private struct Dashboard: View {
                             switch progressionPage {
                             case .energy: EnergyCheckout(energy: $demoEnergy)
                             case .missions:
-                                MissionCatalog(session: session, player: player, marked: $demoMarks) {
-                                    self.progressionPage = nil
-                                }
+                                MissionCatalog(session: session, player: player, marked: $demoMarks,
+                                               goBack: { self.progressionPage = nil }, openDestination: openMission)
                             case .notices:
                                 NotificationInbox(notices: notices, simulate: addDemoNotice, open: openNotice) {
                                     for index in notices.indices { notices[index].read = true }
@@ -743,7 +743,7 @@ private struct Dashboard: View {
                                 challengeSent(selected, date: sentDate)
                             } else if challengeMode {
                                 backLink("Volver al perfil") { challengeMode = false }.disabled(session.busy)
-                                ChallengePanel(player: player, rival: selected, session: session) { date in
+                                ChallengePanel(player: player, rival: selected, session: session, preferredRanked: missionRanked) { date in
                                     sentDate = date
                                 }
                             } else {
@@ -823,7 +823,26 @@ private struct Dashboard: View {
         duelTab = duel.pending ? .pending : duel.done ? .history : .active
     }
 
+    private func openMission(_ destination: MissionDestination) {
+        switch destination {
+        case .ranked:
+            showTab(.ranking)
+            missionRanked = true
+        case .friendly:
+            showTab(.ranking)
+            missionRanked = false
+        case .rivals:
+            showTab(.ranking)
+        case .activeDuels:
+            showTab(.duels)
+            duelTab = .active
+        case .profile:
+            showTab(.home)
+        }
+    }
+
     private func showTab(_ route: DashboardTab) {
+        missionRanked = nil
         rival = nil
         reporting = nil
         challengeMode = false
@@ -1024,7 +1043,7 @@ private struct Dashboard: View {
                             metric("ENERGÍA", "Recargar", "bolt", blue)
                         }.buttonStyle(.plain).accessibilityLabel("Recargar energía")
                         Rectangle().fill(purple.opacity(0.10)).frame(width: 1, height: 77)
-                        Button { progressionPage = .missions } label: {
+                        Button { missionRanked = nil; progressionPage = .missions } label: {
                             metric("RETOS DIARIOS", "Ver 7 retos", "calendarCheck", mint)
                         }.buttonStyle(.plain).accessibilityLabel("Ver los siete retos diarios")
                     }
@@ -1673,6 +1692,7 @@ private struct ChallengePanel: View {
     let player: Player
     let rival: Player
     @ObservedObject var session: SessionModel
+    let preferredRanked: Bool?
     var done: (Date) -> Void
     @State private var catalog: DuelCatalog?
     @State private var rivalId: Int?
@@ -1731,6 +1751,9 @@ private struct ChallengePanel: View {
             do {
                 let options = try await session.challengeOptions(for: rival)
                 rivalId = options.rival.userId
+                if type == 0, let preferredRanked {
+                    type = options.catalog.matchTypes.first { $0.affectsScore == preferredRanked }?.id ?? 0
+                }
                 catalog = options.catalog
             } catch is CancellationError {
                 return
@@ -1948,12 +1971,17 @@ private struct EnergyCheckout: View {
     }
 }
 
+private enum MissionDestination {
+    case ranked, friendly, rivals, activeDuels, profile
+}
+
 @MainActor
 private struct MissionCatalog: View {
     @ObservedObject var session: SessionModel
     let player: Player
     @Binding var marked: Set<String>
     let goBack: () -> Void
+    let openDestination: (MissionDestination) -> Void
 
     private enum MissionStatus {
         case complete, pending, unavailable
@@ -1995,11 +2023,13 @@ private struct MissionCatalog: View {
         var id: String { key }
     }
 
-    init(session: SessionModel, player: Player, marked: Binding<Set<String>>, goBack: @escaping () -> Void) {
+    init(session: SessionModel, player: Player, marked: Binding<Set<String>>, goBack: @escaping () -> Void,
+         openDestination: @escaping (MissionDestination) -> Void) {
         _session = ObservedObject(wrappedValue: session)
         self.player = player
         _marked = marked
         self.goBack = goBack
+        self.openDestination = openDestination
     }
 
     private enum Board: String, CaseIterable {
@@ -2085,6 +2115,7 @@ private struct MissionCatalog: View {
                         .font(nunito(24, "Black")).foregroundStyle(ink)
                         .accessibilityAddTraits(.isHeader)
                     Text(item.mission.detail).font(nunito(15, "Regular")).foregroundStyle(slate)
+                    Text("Esta función aún no está disponible en la app.").font(nunito(13)).foregroundStyle(slate)
                     if item.mission.state != .complete && !marked.contains(item.key) && claims["\(player.id)|" + item.key] == nil {
                         PrimaryButton(label: "Simular finalización") {
                             marked.insert(item.key)
@@ -2182,6 +2213,17 @@ private struct MissionCatalog: View {
         (try? JSONDecoder().decode([String: Int].self, from: claimData)) ?? [:]
     }
 
+    private func destination(for mission: Mission) -> MissionDestination? {
+        switch mission.id {
+        case "D01", "D10": return .ranked
+        case "D02": return .friendly
+        case "D09": return .activeDuels
+        case "D11", "H03": return .rivals
+        case "H02": return player.playingStyle != nil ? .profile : nil
+        default: return nil
+        }
+    }
+
     private func missionCard(_ mission: Mission, period: String) -> some View {
         let key = period + "-" + mission.id
         let claimKey = "\(player.id)|" + key
@@ -2191,14 +2233,18 @@ private struct MissionCatalog: View {
 
         return VStack(spacing: 8) {
             Button {
-                detail = MissionDetail(mission: mission, key: key)
+                if let destination = destination(for: mission) {
+                    openDestination(destination)
+                } else {
+                    detail = MissionDetail(mission: mission, key: key)
+                }
             } label: {
                 VStack(spacing: 6) {
                     Group {
                         if mission.id.hasPrefix("H") {
                             MilestoneIllustration(id: mission.id)
                         } else {
-                            MissionArtwork.forMission(mission.id).frame(height: 124)
+                            MissionArtwork(id: mission.id)
                         }
                     }
                         .grayscale(unlocked ? 0 : 1)
@@ -2225,7 +2271,7 @@ private struct MissionCatalog: View {
             .buttonStyle(.plain)
             .accessibilityLabel(mission.title)
             .accessibilityValue("\(unlocked ? "Completado" : mission.state.title), \(mission.points) puntos")
-            .accessibilityHint("Ver detalle")
+            .accessibilityHint(destination(for: mission) == nil ? "Ver detalle" : "Ir a la actividad")
 
             Button {
                 var latest = claims
@@ -2286,7 +2332,6 @@ private struct MilestoneIllustration: View {
 
             switch id {
             case "H03":
-                ellipse(18, 104, 84, 10, 0xF2E8FD)
                 polygon(0x492194, [(19, 10), (48, 10), (72, 49), (47, 59)])
                 polygon(0x712ADE, [(69, 10), (101, 10), (74, 59), (49, 59)])
                 polygon(0x9E61F0, [(77, 10), (90, 10), (65, 53), (58, 48)])
@@ -2310,12 +2355,6 @@ private struct MilestoneIllustration: View {
                 ellipse(52, 68, 18, 17, 0xB9791D)
                 ellipse(68, 85, 8, 8, 0xAB6B19)
             case "H01":
-                ellipse(14, 102, 90, 9, 0xEFE9F7)
-                polygon(0xCFC3EA, [(13, 59), (97, 59), (111, 83), (5, 83)])
-                polygon(0xE6DDF5, [(17, 63), (94, 63), (103, 78), (12, 78)])
-                stroke(0xC2B6DA, 3, [(10, 84), (10, 98)])
-                stroke(0xC2B6DA, 3, [(105, 84), (105, 98)])
-                stroke(0xAFA0CC, 3, [(15, 58), (15, 52), (98, 52), (98, 58)])
                 rounded(38, 14, 47, 89, 11, 0x393455)
                 rounded(42, 18, 39, 81, 8, 0xE0D8F4)
                 polygon(0xEBE7F9, [(42, 30), (80, 18), (80, 39), (42, 63)])
@@ -2325,7 +2364,6 @@ private struct MilestoneIllustration: View {
                 ellipse(72, 65, 8, 8, 0xFFFFFF)
                 rounded(74, 69, 4, 10, 1, 0xFFFFFF)
             case "H02":
-                ellipse(12, 101, 96, 11, 0xF1E9FC)
                 ellipse(58, 45, 51, 51, 0xAD83F1)
                 ellipse(64, 51, 39, 39, 0xEEE4FE)
                 ellipse(70, 57, 27, 27, 0xB993F3)
@@ -2347,96 +2385,26 @@ private struct MilestoneIllustration: View {
 }
 
 private struct MissionArtwork: View {
-    private enum Palette {
-        case violet, warm, teal
+    let id: String
 
-        var ink: Color {
-            switch self {
-            case .violet: return purple
-            case .warm: return Color(red: 0.68, green: 0.31, blue: 0.20)
-            case .teal: return Color(red: 0.05, green: 0.47, blue: 0.38)
-            }
-        }
-
-        var paper: Color {
-            switch self {
-            case .violet: return lilac
-            case .warm: return peach
-            case .teal: return Color(red: 0.86, green: 0.96, blue: 0.93)
-            }
-        }
-    }
-
-    private enum Motif { case court, award, motion }
-
-    private let main: String
-    private let badge: String
-    private let palette: Palette
-    private let motif: Motif
-
-    static func forMission(_ id: String) -> Self {
+    private var icon: (name: String, color: Color) {
         switch id {
-        case "D01": return Self(main: "paddle", badge: "chart", palette: .violet, motif: .court)
-        case "D02": return Self(main: "users", badge: "paddle", palette: .teal, motif: .court)
-        case "D04": return Self(main: "clock", badge: "bolt", palette: .warm, motif: .motion)
-        case "D08": return Self(main: "user", badge: "star", palette: .teal, motif: .motion)
-        case "D09": return Self(main: "calendarCheck", badge: "paddle", palette: .violet, motif: .court)
-        case "D10": return Self(main: "trophy", badge: "star", palette: .warm, motif: .award)
-        case "D11": return Self(main: "swords", badge: "users", palette: .violet, motif: .court)
-        case "H01": return Self(main: "phone", badge: "lock", palette: .teal, motif: .motion)
-        case "H02": return Self(main: "target", badge: "paddle", palette: .violet, motif: .motion)
-        default: return Self(main: "medal", badge: "paddle", palette: .warm, motif: .award)
+        case "D01": return ("paddle", purple)
+        case "D02": return ("users", Color(red: 0.05, green: 0.47, blue: 0.38))
+        case "D04": return ("clock", Color(red: 0.68, green: 0.31, blue: 0.20))
+        case "D08": return ("user", Color(red: 0.05, green: 0.47, blue: 0.38))
+        case "D09": return ("calendarCheck", purple)
+        case "D10": return ("trophy", Color(red: 0.68, green: 0.31, blue: 0.20))
+        case "D11": return ("swords", purple)
+        default: return ("medal", purple)
         }
     }
 
     var body: some View {
-        ZStack {
-            LinearGradient(colors: [.white, palette.paper], startPoint: .topLeading, endPoint: .bottomTrailing)
-            Canvas { context, size in
-                let center = CGPoint(x: size.width / 2, y: 52)
-                var marks = Path()
-                switch motif {
-                case .court:
-                    let court = CGRect(x: center.x - 64, y: 21, width: 128, height: 62)
-                    marks.addRoundedRect(in: court, cornerSize: CGSize(width: 6, height: 6))
-                    marks.addRect(court.insetBy(dx: 10, dy: 8))
-                    marks.move(to: CGPoint(x: court.midX, y: court.minY))
-                    marks.addLine(to: CGPoint(x: court.midX, y: court.maxY))
-                case .award:
-                    for radius in [CGFloat(40), 49] {
-                        marks.addEllipse(in: CGRect(x: center.x - radius, y: center.y - radius,
-                                                   width: radius * 2, height: radius * 2))
-                    }
-                case .motion:
-                    for index in 0..<3 {
-                        let y = 31.0 + CGFloat(index) * 12
-                        marks.move(to: CGPoint(x: center.x - 57 + CGFloat(index) * 4, y: y + 9))
-                        marks.addLine(to: CGPoint(x: center.x + 57 - CGFloat(index) * 4, y: y - 9))
-                    }
-                }
-                context.stroke(marks, with: .color(palette.ink.opacity(0.23)), lineWidth: 1)
-            }
-
-            Circle().fill(Color.white.opacity(0.84))
-                .frame(width: 64, height: 64)
-                .overlay { Circle().strokeBorder(palette.ink.opacity(0.18), lineWidth: 1) }
-            if main == "phone" {
-                Image(systemName: "iphone")
-                    .font(.system(size: 33, weight: .medium))
-                    .foregroundStyle(palette.ink)
-            } else {
-                Glyph(main, 37, palette.ink)
-            }
-            Glyph(badge, 16, palette.ink)
-                .frame(width: 29, height: 29)
-                .background(.white, in: Circle())
-                .overlay { Circle().strokeBorder(palette.ink.opacity(0.20), lineWidth: 1) }
-                .offset(x: 34, y: 23)
-        }
-        .frame(height: 104)
-        .frame(maxWidth: .infinity)
-        .clipShape(RoundedRectangle(cornerRadius: 17))
-        .accessibilityHidden(true)
+        Glyph(icon.name, 62, icon.color)
+            .frame(maxWidth: .infinity)
+            .frame(height: 124)
+            .accessibilityHidden(true)
     }
 }
 
