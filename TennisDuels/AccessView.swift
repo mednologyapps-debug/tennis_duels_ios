@@ -669,7 +669,6 @@ private struct Dashboard: View {
     @State private var notices: [DuelNotice] = []
     @State private var fingerprints: [Int: String]?
     @State private var demoEnergy = 5
-    @State private var demoScore = 0
     @State private var demoMarks: Set<String> = []
     @Environment(\.scenePhase) private var scenePhase
 
@@ -710,10 +709,15 @@ private struct Dashboard: View {
                 if let progressionPage {
                     ScrollView {
                         page {
-                            backLink(progressionPage == .notices ? "Volver" : "Volver a Inicio") { self.progressionPage = nil }
+                            if progressionPage != .missions {
+                                backLink(progressionPage == .notices ? "Volver" : "Volver a Inicio") { self.progressionPage = nil }
+                            }
                             switch progressionPage {
                             case .energy: EnergyCheckout(energy: $demoEnergy)
-                            case .missions: MissionCatalog(session: session, player: player, marked: $demoMarks, points: $demoScore)
+                            case .missions:
+                                MissionCatalog(session: session, player: player, marked: $demoMarks) {
+                                    self.progressionPage = nil
+                                }
                             case .notices:
                                 NotificationInbox(notices: notices, simulate: addDemoNotice, open: openNotice) {
                                     for index in notices.indices { notices[index].read = true }
@@ -1968,7 +1972,7 @@ private struct MissionCatalog: View {
     @ObservedObject var session: SessionModel
     let player: Player
     @Binding var marked: Set<String>
-    @Binding var points: Int
+    let goBack: () -> Void
 
     private enum MissionStatus {
         case complete, pending, unavailable
@@ -1987,16 +1991,34 @@ private struct MissionCatalog: View {
         let detail: String
         let points: Int
         let state: MissionStatus
+
+        var cardTitle: String {
+            switch id {
+            case "H03": return "Primer duelo"
+            case "H01": return "Verifica tu celular"
+            case "H02": return "Estilo de juego"
+            default: return title
+            }
+        }
     }
 
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var board: Board = .daily
+    @State private var detail: MissionDetail?
+    @AppStorage("tennisduels.demo.claims") private var claimData = Data()
+    @ScaledMetric(relativeTo: .body) private var titleHeight: CGFloat = 36
 
-    init(session: SessionModel, player: Player, marked: Binding<Set<String>>, points: Binding<Int>) {
+    private struct MissionDetail: Identifiable {
+        let mission: Mission
+        let key: String
+        var id: String { key }
+    }
+
+    init(session: SessionModel, player: Player, marked: Binding<Set<String>>, goBack: @escaping () -> Void) {
         _session = ObservedObject(wrappedValue: session)
         self.player = player
         _marked = marked
-        _points = points
+        self.goBack = goBack
     }
 
     private enum Board: String, CaseIterable {
@@ -2011,12 +2033,25 @@ private struct MissionCatalog: View {
             let period = daily ? String(describing: limaDay(context.date)) : "único"
             let complete = missions.filter { $0.state == .complete }.count
             let tested = missions.filter { marked.contains(period + "-" + $0.id) }.count
+            let points = claims.filter { $0.key.hasPrefix("\(player.id)|") }.values.reduce(0, +)
 
             VStack(alignment: .leading, spacing: 14) {
-                Text(daily ? "Retos diarios" : "Hitos")
-                    .font(nunito(26, "Black", relativeTo: .title2))
-                    .foregroundStyle(ink)
-                    .accessibilityAddTraits(.isHeader)
+                HStack(spacing: 7) {
+                    Button(action: goBack) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 19, weight: .semibold))
+                            .foregroundStyle(purple)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Volver a Inicio")
+
+                    Text(daily ? "Retos diarios" : "Hitos")
+                        .font(nunito(26, "Black", relativeTo: .title2))
+                        .foregroundStyle(ink)
+                        .accessibilityAddTraits(.isHeader)
+                }
 
                 HStack(spacing: 4) {
                     ForEach(Board.allCases, id: \.self) { item in
@@ -2035,7 +2070,7 @@ private struct MissionCatalog: View {
                 .padding(4)
                 .background(glass.opacity(0.65), in: RoundedRectangle(cornerRadius: 16))
 
-                progress(total: missions.count, complete: complete, tested: tested, daily: daily)
+                progress(total: missions.count, complete: complete, tested: tested, points: points, daily: daily)
                 let column = GridItem(typeSize.isAccessibilitySize ? .flexible() : .adaptive(minimum: 150),
                                       spacing: 12, alignment: .top)
                 LazyVGrid(columns: [column], spacing: 12) {
@@ -2054,35 +2089,59 @@ private struct MissionCatalog: View {
                 }
                 .buttonStyle(.plain).disabled(session.busy)
             }
-        }.frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func progress(total: Int, complete: Int, tested: Int, daily: Bool) -> some View {
-        Card(radius: 20) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .firstTextBaseline, spacing: 7) {
-                    Text("\(complete) de \(total)").font(nunito(18, "Black")).foregroundStyle(purple)
-                    Text("completados").font(nunito(14)).foregroundStyle(ink)
-                }
-                .accessibilityElement(children: .combine)
-
-                HStack(spacing: 4) {
-                    ForEach(0..<total, id: \.self) { index in
-                        Capsule().fill(index < complete ? purple : lilac).frame(height: 6)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fullScreenCover(item: $detail) { item in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    Button { detail = nil } label: {
+                        Label("Volver", systemImage: "chevron.left")
+                            .font(nunito(14, "Black")).foregroundStyle(purple)
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.plain)
+                    Text(item.mission.title)
+                        .font(nunito(24, "Black")).foregroundStyle(ink)
+                        .accessibilityAddTraits(.isHeader)
+                    Text(item.mission.detail).font(nunito(15, "Regular")).foregroundStyle(slate)
+                    if item.mission.state != .complete && !marked.contains(item.key) && claims["\(player.id)|" + item.key] == nil {
+                        PrimaryButton(label: "Simular finalización") {
+                            marked.insert(item.key)
+                            detail = nil
+                        }
                     }
                 }
-                .accessibilityHidden(true)
+                .padding(20)
+                .frame(maxWidth: 500)
+                .frame(maxWidth: .infinity, alignment: .center)
+            }
+            .background { Backdrop() }
+        }
+    }
 
-                Text(daily ? "Se renuevan a medianoche (Lima)" : "Se completan una sola vez")
-                    .font(nunito(12, "Regular")).foregroundStyle(slate)
-                if tested > 0 || points > 0 {
-                    Text("Prueba: \(tested) de \(total) simulados · \(points) pts acumulados")
-                        .font(nunito(12, "Bold")).foregroundStyle(slate)
+    private func progress(total: Int, complete: Int, tested: Int, points: Int, daily: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Text("\(complete) de \(total)").font(nunito(18, "Black")).foregroundStyle(purple)
+                Text("completados").font(nunito(14)).foregroundStyle(ink)
+            }
+            .accessibilityElement(children: .combine)
+
+            HStack(spacing: 4) {
+                ForEach(0..<total, id: \.self) { index in
+                    Capsule().fill(index < complete ? purple : lilac).frame(height: 6)
                 }
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityHidden(true)
+
+            Text(daily ? "Se renuevan a medianoche (Lima)" : "Se completan una sola vez")
+                .font(nunito(12, "Regular")).foregroundStyle(slate)
+            if tested > 0 || points > 0 {
+                Text("Prueba: \(tested) de \(total) simulados · \(points) pts canjeados")
+                    .font(nunito(12, "Bold")).foregroundStyle(slate)
+            }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var limaCalendar: Calendar {
@@ -2138,52 +2197,171 @@ private struct MissionCatalog: View {
         return parser.date(from: raw) ?? ISO8601DateFormatter().date(from: raw)
     }
 
+    private var claims: [String: Int] {
+        (try? JSONDecoder().decode([String: Int].self, from: claimData)) ?? [:]
+    }
+
     private func missionCard(_ mission: Mission, period: String) -> some View {
         let key = period + "-" + mission.id
-        let simulated = marked.contains(key)
-        let art = MissionArtwork.forMission(mission.id)
+        let claimKey = "\(player.id)|" + key
+        let claimed = claims[claimKey] != nil
+        let unlocked = claimed || mission.state == .complete || marked.contains(key)
+        let canClaim = unlocked && !claimed
 
-        return Card(radius: 21) {
-            VStack(alignment: .leading, spacing: 0) {
-                art
-                VStack(alignment: .leading, spacing: 7) {
-                    Text(mission.title)
-                        .font(nunito(15, "Black")).foregroundStyle(ink)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text(mission.detail)
-                        .font(nunito(12, "Regular")).foregroundStyle(slate)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text(mission.state.title)
-                        .font(nunito(11, "Bold")).foregroundStyle(slate)
-                    Text("+\(mission.points) pts")
-                        .font(nunito(13, "Black")).foregroundStyle(purple)
-                        .padding(.horizontal, 8).padding(.vertical, 4)
-                        .background(lilac.opacity(0.68), in: Capsule())
-                        .accessibilityLabel("\(mission.points) puntos de ranking")
-                    if simulated {
-                        Label("Simulado", systemImage: "checkmark")
-                            .font(nunito(13, "Black")).foregroundStyle(purple)
-                            .frame(minHeight: 44)
-                    } else {
-                        Button {
-                            if marked.insert(key).inserted { points += mission.points }
-                        } label: {
-                            Text("Simular").font(nunito(13, "Black")).foregroundStyle(purple)
-                                .frame(minHeight: 44, alignment: .leading)
-                                .contentShape(Rectangle())
+        return VStack(spacing: 8) {
+            Button {
+                detail = MissionDetail(mission: mission, key: key)
+            } label: {
+                VStack(spacing: 6) {
+                    Group {
+                        if mission.id.hasPrefix("H") {
+                            MilestoneIllustration(id: mission.id)
+                        } else {
+                            MissionArtwork.forMission(mission.id).frame(height: 124)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Simular finalización de \(mission.title)")
-                        .accessibilityHint("Suma puntos de prueba")
                     }
+                        .grayscale(unlocked ? 0 : 1)
+                        .opacity(unlocked ? 1 : 0.68)
+                        .padding(.top, 14)
+
+                    Text(mission.cardTitle)
+                        .font(nunito(14, "Black"))
+                        .foregroundStyle(ink)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                        .frame(maxWidth: .infinity, minHeight: titleHeight)
                 }
-                .padding(.horizontal, 12)
-                .padding(.top, 10)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .overlay(alignment: .topTrailing) {
+                    Text("\(mission.points)")
+                        .font(nunito(14, "Black"))
+                        .foregroundStyle(unlocked ? purple : slate)
+                        .frame(width: 34, height: 34)
+                        .background(unlocked ? lilac : Color(white: 0.92), in: Circle())
+                        .accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
             }
-            .padding(4)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .buttonStyle(.plain)
+            .accessibilityLabel(mission.title)
+            .accessibilityValue("\(unlocked ? "Completado" : mission.state.title), \(mission.points) puntos")
+            .accessibilityHint("Ver detalle")
+
+            Button {
+                var latest = claims
+                guard unlocked, latest[claimKey] == nil else { return }
+                latest[claimKey] = mission.points
+                if let encoded = try? JSONEncoder().encode(latest) { claimData = encoded }
+            } label: {
+                Text(claimed ? "Canjeados" : "Canjear puntos")
+                    .font(nunito(13, "Black"))
+                    .foregroundStyle(canClaim ? .white : slate)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(canClaim ? purple : Color(white: 0.91), in: RoundedRectangle(cornerRadius: 12))
+            }
+            .buttonStyle(.plain)
+            .disabled(!canClaim)
         }
+        .padding(9)
+        .background(.white, in: RoundedRectangle(cornerRadius: 20))
+        .overlay {
+            RoundedRectangle(cornerRadius: 20).strokeBorder(lilac, lineWidth: 1).allowsHitTesting(false)
+        }
+    }
+}
+
+private struct MilestoneIllustration: View {
+    let id: String
+
+    var body: some View {
+        Canvas { context, size in
+            let scale = min(size.width, size.height) / 120
+            var drawing = context
+            drawing.translateBy(x: (size.width - 120 * scale) / 2, y: (size.height - 120 * scale) / 2)
+            drawing.scaleBy(x: scale, y: scale)
+
+            func color(_ rgb: Int) -> Color {
+                Color(red: Double(rgb >> 16 & 255) / 255, green: Double(rgb >> 8 & 255) / 255, blue: Double(rgb & 255) / 255)
+            }
+            func ellipse(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, _ rgb: Int) {
+                drawing.fill(Path(ellipseIn: CGRect(x: x, y: y, width: w, height: h)), with: .color(color(rgb)))
+            }
+            func rounded(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, _ r: CGFloat, _ rgb: Int) {
+                drawing.fill(Path(roundedRect: CGRect(x: x, y: y, width: w, height: h), cornerRadius: r),
+                             with: .color(color(rgb)))
+            }
+            func path(_ points: [(CGFloat, CGFloat)], closed: Bool) -> Path {
+                Path { path in
+                    path.addLines(points.map { CGPoint(x: $0.0, y: $0.1) })
+                    if closed { path.closeSubpath() }
+                }
+            }
+            func polygon(_ rgb: Int, _ points: [(CGFloat, CGFloat)]) {
+                drawing.fill(path(points, closed: true), with: .color(color(rgb)))
+            }
+            func stroke(_ rgb: Int, _ width: CGFloat, _ points: [(CGFloat, CGFloat)]) {
+                drawing.stroke(path(points, closed: false), with: .color(color(rgb)), lineWidth: width)
+            }
+
+            switch id {
+            case "H03":
+                ellipse(18, 104, 84, 10, 0xF2E8FD)
+                polygon(0x492194, [(19, 10), (48, 10), (72, 49), (47, 59)])
+                polygon(0x712ADE, [(69, 10), (101, 10), (74, 59), (49, 59)])
+                polygon(0x9E61F0, [(77, 10), (90, 10), (65, 53), (58, 48)])
+                polygon(0x8851D9, [(25, 10), (35, 10), (59, 51), (51, 55)])
+                rounded(45, 51, 30, 10, 4, 0x9C6216)
+                stroke(0xD18B29, 2, [(29, 99), (20, 88), (15, 74), (16, 64)])
+                stroke(0xD18B29, 2, [(91, 99), (100, 88), (105, 74), (104, 64)])
+                ellipse(12, 62, 7, 12, 0xE9A836)
+                ellipse(10, 73, 7, 12, 0xE9A836)
+                ellipse(15, 84, 7, 12, 0xE9A836)
+                ellipse(21, 91, 7, 12, 0xE9A836)
+                ellipse(101, 62, 7, 12, 0xE9A836)
+                ellipse(103, 73, 7, 12, 0xE9A836)
+                ellipse(98, 84, 7, 12, 0xE9A836)
+                ellipse(92, 91, 7, 12, 0xE9A836)
+                ellipse(30, 54, 60, 57, 0xB5791F)
+                ellipse(31, 54, 58, 53, 0xFFC147)
+                ellipse(37, 59, 46, 44, 0xFFE890)
+                ellipse(41, 63, 38, 36, 0xF6B635)
+                polygon(0xA86C18, [(54, 78), (59, 83), (51, 93), (46, 93), (46, 88)])
+                ellipse(52, 68, 18, 17, 0xB9791D)
+                ellipse(68, 85, 8, 8, 0xAB6B19)
+            case "H01":
+                ellipse(14, 102, 90, 9, 0xEFE9F7)
+                polygon(0xCFC3EA, [(13, 59), (97, 59), (111, 83), (5, 83)])
+                polygon(0xE6DDF5, [(17, 63), (94, 63), (103, 78), (12, 78)])
+                stroke(0xC2B6DA, 3, [(10, 84), (10, 98)])
+                stroke(0xC2B6DA, 3, [(105, 84), (105, 98)])
+                stroke(0xAFA0CC, 3, [(15, 58), (15, 52), (98, 52), (98, 58)])
+                rounded(38, 14, 47, 89, 11, 0x393455)
+                rounded(42, 18, 39, 81, 8, 0xE0D8F4)
+                polygon(0xEBE7F9, [(42, 30), (80, 18), (80, 39), (42, 63)])
+                rounded(53, 23, 17, 4, 2, 0x423B65)
+                polygon(0xFFFFFF, [(75, 52), (96, 59), (95, 75), (90, 86), (76, 94), (62, 86), (56, 75), (56, 59)])
+                polygon(0x8B4AFA, [(75, 56), (92, 62), (91, 74), (87, 83), (76, 90), (65, 83), (60, 74), (60, 62)])
+                ellipse(72, 65, 8, 8, 0xFFFFFF)
+                rounded(74, 69, 4, 10, 1, 0xFFFFFF)
+            case "H02":
+                ellipse(12, 101, 96, 11, 0xF1E9FC)
+                ellipse(58, 45, 51, 51, 0xAD83F1)
+                ellipse(64, 51, 39, 39, 0xEEE4FE)
+                ellipse(70, 57, 27, 27, 0xB993F3)
+                ellipse(76, 63, 15, 15, 0xF5EFFF)
+                ellipse(80, 67, 7, 7, 0x8552CF)
+                polygon(0x492393, [(34, 63), (41, 69), (25, 88), (18, 88), (16, 83)])
+                ellipse(23, 21, 52, 51, 0x5928AD)
+                ellipse(24, 21, 49, 47, 0x8F45F0)
+                ellipse(29, 24, 39, 37, 0xA46AF4)
+                ellipse(35, 29, 27, 24, 0x9A57F2)
+                ellipse(63, 88, 15, 15, 0xC1ACE8)
+                ellipse(62, 87, 14, 13, 0xF8F3FE)
+            default: break
+            }
+        }
+        .frame(height: 124)
+        .accessibilityHidden(true)
     }
 }
 
