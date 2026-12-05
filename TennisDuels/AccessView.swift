@@ -36,10 +36,10 @@ final class SessionModel: ObservableObject {
         await refresh()
     }
 
-    func complete(name: String, lastname: String, gender: String, country: String, style: Int) async {
+    func complete(name: String, lastname: String, gender: String, phone: String, country: String, style: Int) async {
         guard let token else { return }
         await run {
-            try await api.completeProfile(token: token, name: name, lastname: lastname, gender: gender, country: country, style: style)
+            try await api.completeProfile(token: token, name: name, lastname: lastname, gender: gender, phone: phone, country: country, style: style)
             profile = try await api.profile(token: token)
         }
         await refresh()
@@ -237,7 +237,11 @@ private struct FormField<Content: View>: View {
         VStack(alignment: .leading, spacing: 7) {
             Text(label).font(nunito(14))
             HStack(spacing: 12) {
-                Glyph(icon, 18, slate.opacity(0.72))
+                if icon == "phone" {
+                    Image(systemName: "phone").font(.system(size: 16)).foregroundStyle(slate.opacity(0.72)).accessibilityHidden(true)
+                } else {
+                    Glyph(icon, 18, slate.opacity(0.72))
+                }
                 content.font(nunito(16, "Regular")).foregroundStyle(ink)
             }
             .padding(.horizontal, 16)
@@ -294,7 +298,7 @@ struct AccessView: View {
                         VStack(spacing: 4) {
                             Text(registering ? "Crea tu cuenta" : "¡Bienvenido de vuelta!")
                                 .font(nunito(24, "Black", relativeTo: .title2)).accessibilityAddTraits(.isHeader)
-                            Text(registering ? "Empieza a competir en Tennis Duels" : "Inicia sesión para seguir compitiendo")
+                            Text(registering ? "Paso 1 de 2 · Datos de acceso" : "Inicia sesión para seguir compitiendo")
                                 .font(nunito(14)).foregroundStyle(slate)
                         }
                         .multilineTextAlignment(.center)
@@ -302,6 +306,7 @@ struct AccessView: View {
                     .padding(.bottom, 8)
                     Card {
                         VStack(spacing: 16) {
+                            if registering { StepBars(step: 1) }
                             FormField(label: "Correo electrónico", icon: "mail") {
                                 TextField("tu@email.com", text: $email)
                                     .keyboardType(.emailAddress).textInputAutocapitalization(.never)
@@ -314,9 +319,9 @@ struct AccessView: View {
                                     .accessibilityLabel("Contraseña")
                             }
                             if registering {
-                                FormField(label: "Confirma tu contraseña", icon: "lock") {
+                                FormField(label: "Confirmar contraseña", icon: "lock") {
                                     SecureField("••••••••", text: $confirmation).textContentType(.newPassword)
-                                        .accessibilityLabel("Confirma tu contraseña")
+                                        .accessibilityLabel("Confirmar contraseña")
                                 }
                             }
                             if !session.isConfigured {
@@ -326,7 +331,7 @@ struct AccessView: View {
                                 Text(error).font(nunito(13)).foregroundStyle(rose)
                             }
                             PrimaryButton(
-                                label: session.busy ? "Cargando…" : registering ? "Crear cuenta" : "Iniciar sesión",
+                                label: session.busy ? "Cargando…" : registering ? "Continuar" : "Iniciar sesión",
                                 enabled: session.isConfigured && !session.busy,
                                 action: submit
                             )
@@ -364,6 +369,7 @@ private struct CompletePlayer: View {
     @ObservedObject var session: SessionModel
     @State private var name = ""
     @State private var last = ""
+    @State private var phone = ""
     @State private var gender = ""
     @State private var country = "PE"
     @State private var style = 0
@@ -380,18 +386,26 @@ private struct CompletePlayer: View {
         ScrollView {
             VStack(spacing: 23) {
                 Logo()
-                Text("Completa tu perfil").font(nunito(24, "Black"))
+                VStack(spacing: 4) {
+                    Text("Completa tu perfil").font(nunito(24, "Black"))
+                    Text("Paso 2 de 2 · Cuéntanos sobre ti").font(nunito(14)).foregroundStyle(slate)
+                }
                 Card {
                     VStack(spacing: 15) {
-                        FormField(label: "Nombres", icon: "user") {
-                            TextField("Tus nombres", text: $name).textContentType(.givenName)
+                        StepBars(step: 2)
+                        FormField(label: "Nombre", icon: "user") {
+                            TextField("Ej. Carlos", text: $name).textContentType(.givenName)
                         }
                         FormField(label: "Apellidos", icon: "user") {
-                            TextField("Tus apellidos", text: $last).textContentType(.familyName)
+                            TextField("Ej. Pérez Gómez", text: $last).textContentType(.familyName)
                         }
                         HStack(spacing: 12) {
                             genderButton("Masculino", id: "male")
                             genderButton("Femenino", id: "female")
+                        }
+                        FormField(label: "Teléfono", icon: "phone") {
+                            TextField("Ej. +51 987 654 321", text: $phone)
+                                .keyboardType(.phonePad).textContentType(.telephoneNumber)
                         }
                         Picker("País", selection: $country) {
                             ForEach(regions, id: \.id) { Text($0.title).tag($0.id) }
@@ -404,13 +418,13 @@ private struct CompletePlayer: View {
                             Text(error).foregroundStyle(rose)
                             Button("Reintentar") { Task { await session.refresh() } }.foregroundStyle(purple)
                         }
-                        PrimaryButton(label: session.busy ? "Cargando…" : "Completar registro",
+                        PrimaryButton(label: session.busy ? "Guardando…" : "Finalizar registro",
                                       enabled: !session.busy && !name.trimmingCharacters(in: .whitespaces).isEmpty &&
-                                      !last.trimmingCharacters(in: .whitespaces).isEmpty && !gender.isEmpty && style > 0) {
+                                      !last.trimmingCharacters(in: .whitespaces).isEmpty && !phone.trimmingCharacters(in: .whitespaces).isEmpty && !gender.isEmpty && style > 0) {
                             Task {
                                 await session.complete(name: name.trimmingCharacters(in: .whitespaces),
                                                        lastname: last.trimmingCharacters(in: .whitespaces),
-                                                       gender: gender, country: country, style: style)
+                                                       gender: gender, phone: phone, country: country, style: style)
                             }
                         }
                     }
@@ -440,6 +454,18 @@ private struct CompletePlayer: View {
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(gender == id ? .isSelected : [])
+    }
+}
+
+private struct StepBars: View {
+    let step: Int
+    var body: some View {
+        HStack(spacing: 5) {
+            ForEach(1...2, id: \.self) { index in
+                Capsule().fill(index <= step ? purple : purple.opacity(0.13)).frame(height: 5)
+            }
+        }
+        .accessibilityLabel("Paso \(step) de 2")
     }
 }
 

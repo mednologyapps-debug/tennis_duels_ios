@@ -132,9 +132,9 @@ struct TennisAPI {
         try decode(Styles.self, await request("playing-styles", token: token)).playingStyles
     }
 
-    func completeProfile(token: String, name: String, lastname: String, gender: String, country: String, style: Int) async throws {
+    func completeProfile(token: String, name: String, lastname: String, gender: String, phone: String, country: String, style: Int) async throws {
         let data = try JSONSerialization.data(withJSONObject: [
-            "name": name, "lastname": lastname, "gender": gender,
+            "name": name, "lastname": lastname, "gender": gender, "phone": phone.trimmingCharacters(in: .whitespacesAndNewlines),
             "country_iso_code": country, "playing_style_id": style
         ])
         do {
