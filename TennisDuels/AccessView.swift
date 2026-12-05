@@ -1032,14 +1032,6 @@ private struct Dashboard: View {
                 }
                 .padding(.horizontal, 8)
             }
-            Card {
-                HStack(spacing: 4) {
-                    quick("Ranking nacional", "podium", purple, .ranking)
-                    quick("Buscar rival", "paddle", blue, .challenge)
-                    quick("Mis retos", "swords", Color(red: 1, green: 0.40, blue: 0.16), .duels)
-                }
-                .padding(.horizontal, 8).padding(.vertical, 22)
-            }
             activity
         }
     }
@@ -1121,17 +1113,6 @@ private struct Dashboard: View {
             Text(value).font(nunito(15, "Black"))
         }
         .frame(maxWidth: .infinity)
-    }
-
-    private func quick(_ label: String, _ icon: String, _ color: Color, _ route: DashboardTab) -> some View {
-        Button { tab = route } label: {
-            VStack(spacing: 8) {
-                Glyph(icon, 25, .white).frame(width: 50, height: 50)
-                    .background(color, in: Circle()).overlay { Circle().strokeBorder(.white, lineWidth: 3) }
-                    .shadow(color: color.opacity(0.28), radius: 7, x: 0, y: 4)
-                Text(label).font(nunito(12, "Black")).foregroundStyle(ink).lineLimit(1).minimumScaleFactor(0.68)
-            }.frame(maxWidth: .infinity)
-        }.buttonStyle(.plain)
     }
 
     private var activity: some View {
