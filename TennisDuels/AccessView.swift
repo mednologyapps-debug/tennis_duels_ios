@@ -710,15 +710,7 @@ private struct Dashboard: View {
                 if let progressionPage {
                     ScrollView {
                         page {
-                            if progressionPage == .missions {
-                                Button { self.progressionPage = nil } label: {
-                                    Label("Volver a Inicio", systemImage: "chevron.left")
-                                        .font(nunito(13, "Black")).foregroundStyle(MissionBoardColor.active)
-                                        .frame(minHeight: 44)
-                                }.buttonStyle(.plain)
-                            } else {
-                                backLink(progressionPage == .notices ? "Volver" : "Volver a Inicio") { self.progressionPage = nil }
-                            }
+                            backLink(progressionPage == .notices ? "Volver" : "Volver a Inicio") { self.progressionPage = nil }
                             switch progressionPage {
                             case .energy: EnergyCheckout(energy: $demoEnergy)
                             case .missions: MissionCatalog(session: session, player: player, marked: $demoMarks, points: $demoScore)
@@ -729,7 +721,6 @@ private struct Dashboard: View {
                             }
                         }
                     }
-                    .background(progressionPage == .missions ? MissionBoardColor.background : Color.clear)
                     .id(progressionPage)
                 } else if let duel = reporting {
                     ScrollView {
@@ -1972,33 +1963,6 @@ private struct EnergyCheckout: View {
     }
 }
 
-private enum MissionBoardColor {
-    static let background = Color(red: 23/255, green: 25/255, blue: 49/255)
-    static let panel = Color(red: 36/255, green: 38/255, blue: 70/255)
-    static let hero = Color(red: 49/255, green: 43/255, blue: 95/255)
-    static let control = Color(red: 42/255, green: 43/255, blue: 82/255)
-    static let stroke = Color(red: 83/255, green: 83/255, blue: 134/255)
-    static let track = Color(red: 73/255, green: 65/255, blue: 118/255)
-    static let active = Color(red: 205/255, green: 188/255, blue: 255/255)
-    static let secondary = Color(red: 201/255, green: 203/255, blue: 227/255)
-    static let reward = Color(red: 255/255, green: 215/255, blue: 113/255)
-    static let complete = Color(red: 109/255, green: 232/255, blue: 188/255)
-    static let error = Color(red: 255/255, green: 162/255, blue: 170/255)
-}
-
-private struct MissionPanel: ViewModifier {
-    let fill: Color
-    let border: Color
-
-    func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 7)
-        content
-            .background(fill, in: shape)
-            .clipShape(shape)
-            .overlay { shape.strokeBorder(border, lineWidth: 1) }
-    }
-}
-
 @MainActor
 private struct MissionCatalog: View {
     @ObservedObject var session: SessionModel
@@ -2013,13 +1977,6 @@ private struct MissionCatalog: View {
             case .complete: return "Completado"
             case .pending: return "Pendiente"
             case .unavailable: return "Validación pendiente"
-            }
-        }
-        var color: Color {
-            switch self {
-            case .complete: return MissionBoardColor.complete
-            case .pending: return MissionBoardColor.active
-            case .unavailable: return MissionBoardColor.secondary
             }
         }
     }
@@ -2048,46 +2005,46 @@ private struct MissionCatalog: View {
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 60)) { context in
-            let daily = dailyMissions(now: context.date)
-            let period = String(describing: limaDay(context.date))
-            let current = board == .daily ? daily : milestones
-            let keyPrefix = board == .daily ? period : "único"
-            let complete = current.filter { $0.state == .complete }.count
-            let tested = current.filter { marked.contains(keyPrefix + "-" + $0.id) }
-            let demoOnly = tested.filter { $0.state != .complete }.count
+            let daily = board == .daily
+            let missions = daily ? dailyMissions(now: context.date) : milestones
+            let period = daily ? String(describing: limaDay(context.date)) : "único"
+            let complete = missions.filter { $0.state == .complete }.count
+            let tested = missions.filter { marked.contains(period + "-" + $0.id) }.count
 
-            VStack(alignment: .leading, spacing: 12) {
-                scoreboard(total: current.count, complete: complete, demoOnly: demoOnly)
-                HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(daily ? "Retos diarios" : "Hitos")
+                    .font(nunito(26, "Black", relativeTo: .title2))
+                    .foregroundStyle(ink)
+                    .accessibilityAddTraits(.isHeader)
+
+                HStack(spacing: 4) {
                     ForEach(Board.allCases, id: \.self) { item in
                         Button { board = item } label: {
                             Text(item.rawValue)
                                 .font(nunito(14, "Black"))
-                                .foregroundStyle(board == item ? MissionBoardColor.background : MissionBoardColor.secondary)
+                                .foregroundStyle(board == item ? purple : slate)
                                 .frame(maxWidth: .infinity, minHeight: 44)
-                                .background(board == item ? MissionBoardColor.active : MissionBoardColor.panel,
-                                            in: RoundedRectangle(cornerRadius: 6))
+                                .background(board == item ? .white : .clear, in: RoundedRectangle(cornerRadius: 12))
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityAddTraits(board == item ? .isSelected : [])
                     }
                 }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("MODO DEMO").font(boardFont(10)).foregroundStyle(MissionBoardColor.active)
-                    Text("\(tested.count)/\(current.count) probados · \(points) pts de prueba acumulados")
-                        .font(nunito(12, "Bold")).foregroundStyle(MissionBoardColor.secondary)
-                }
-                .padding(.vertical, 2)
-                ForEach(current) { mission in missionCard(mission, period: keyPrefix) }
+                .padding(4)
+                .background(glass.opacity(0.65), in: RoundedRectangle(cornerRadius: 16))
+
+                progress(total: missions.count, complete: complete, tested: tested, daily: daily)
+                ForEach(missions) { mission in missionCard(mission, period: period) }
 
                 if let error = session.error {
-                    Text(error).font(nunito(13)).foregroundStyle(MissionBoardColor.error)
+                    Text(error).font(nunito(13)).foregroundStyle(rose)
                 }
                 Button {
                     Task { await session.refresh() }
                 } label: {
                     Label("Actualizar progreso", systemImage: "arrow.clockwise")
-                        .font(nunito(14, "Black")).foregroundStyle(MissionBoardColor.active)
+                        .font(nunito(14, "Black")).foregroundStyle(purple)
                         .frame(minHeight: 44)
                 }
                 .buttonStyle(.plain).disabled(session.busy)
@@ -2095,50 +2052,32 @@ private struct MissionCatalog: View {
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func scoreboard(total: Int, complete: Int, demoOnly: Int) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(board == .daily ? "REINICIO A MEDIANOCHE · LIMA" : "RECOMPENSAS POR ÚNICA VEZ")
-                .font(boardFont(10)).foregroundStyle(MissionBoardColor.active)
-            Text(board == .daily ? "Retos diarios" : "Hitos únicos")
-                .font(nunito(29, "Black", relativeTo: .title)).foregroundStyle(.white)
-                .accessibilityAddTraits(.isHeader)
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("\(complete)/\(total)").font(boardFont(22)).foregroundStyle(MissionBoardColor.reward)
-                Text("completados").font(nunito(13, "Black")).foregroundStyle(MissionBoardColor.secondary)
-            }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(complete) de \(total) completados")
-            HStack(spacing: 4) {
-                ForEach(0..<total, id: \.self) { index in
-                    let tint = index < complete ? MissionBoardColor.reward
-                        : index < complete + demoOnly ? MissionBoardColor.active : MissionBoardColor.track
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(tint)
-                        .frame(height: 8)
+    private func progress(total: Int, complete: Int, tested: Int, daily: Bool) -> some View {
+        Card(radius: 20) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Text("\(complete) de \(total)").font(nunito(18, "Black")).foregroundStyle(purple)
+                    Text("completados").font(nunito(14)).foregroundStyle(ink)
                 }
-            }.accessibilityHidden(true)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        .background {
-            Canvas { context, size in
-                let court = CGRect(x: size.width * 0.66, y: -26, width: size.width * 0.39, height: 141)
-                var lines = Path()
-                lines.addRect(court)
-                lines.addRect(court.insetBy(dx: court.width * 0.14, dy: 0))
-                lines.move(to: CGPoint(x: court.minX, y: court.midY))
-                lines.addLine(to: CGPoint(x: court.maxX, y: court.midY))
-                lines.move(to: CGPoint(x: court.midX, y: court.midY))
-                lines.addLine(to: CGPoint(x: court.midX, y: court.maxY))
-                context.stroke(lines, with: .color(MissionBoardColor.active.opacity(0.25)), lineWidth: 1.5)
-            }
-            .accessibilityHidden(true)
-        }
-        .modifier(MissionPanel(fill: MissionBoardColor.hero, border: MissionBoardColor.active.opacity(0.58)))
-    }
+                .accessibilityElement(children: .combine)
 
-    private func boardFont(_ size: CGFloat) -> Font {
-        .system(size: size, weight: .bold, design: .monospaced)
+                HStack(spacing: 4) {
+                    ForEach(0..<total, id: \.self) { index in
+                        Capsule().fill(index < complete ? purple : lilac).frame(height: 6)
+                    }
+                }
+                .accessibilityHidden(true)
+
+                Text(daily ? "Se renuevan a medianoche (Lima)" : "Se completan una sola vez")
+                    .font(nunito(12, "Regular")).foregroundStyle(slate)
+                if tested > 0 || points > 0 {
+                    Text("Prueba: \(tested) de \(total) simulados · \(points) pts acumulados")
+                        .font(nunito(12, "Bold")).foregroundStyle(slate)
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 
     private var limaCalendar: Calendar {
@@ -2197,49 +2136,58 @@ private struct MissionCatalog: View {
     private func missionCard(_ mission: Mission, period: String) -> some View {
         let key = period + "-" + mission.id
         let simulated = marked.contains(key)
-        let tone = mission.state.color
-        let icon = missionIcon(mission.id)
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 10) {
-                Glyph(icon, 19, tone)
+        let complete = mission.state == .complete
+
+        return Card(radius: 20) {
+            HStack(alignment: .top, spacing: 11) {
+                Glyph(missionIcon(mission.id), 19, complete ? mint : purple)
                     .frame(width: 36, height: 36)
-                    .modifier(MissionPanel(fill: tone.opacity(0.12), border: tone.opacity(0.46)))
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(mission.title).font(nunito(16, "Black")).foregroundStyle(.white)
-                    Text(mission.detail).font(nunito(13, "Bold")).foregroundStyle(MissionBoardColor.secondary)
+                    .background(complete ? mint.opacity(0.13) : lilac.opacity(0.70),
+                                in: RoundedRectangle(cornerRadius: 11))
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(mission.title)
+                        .font(nunito(16, "Black")).foregroundStyle(ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(mission.detail)
+                        .font(nunito(13, "Regular")).foregroundStyle(slate)
+                        .fixedSize(horizontal: false, vertical: true)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) { missionStatus(mission); missionReward(mission.points) }
+                        VStack(alignment: .leading, spacing: 4) { missionStatus(mission); missionReward(mission.points) }
+                    }
+                    if simulated {
+                        Label("Simulación completada", systemImage: "checkmark")
+                            .font(nunito(13, "Bold")).foregroundStyle(purple)
+                            .padding(.top, 3)
+                    } else {
+                        Button {
+                            if marked.insert(key).inserted { points += mission.points }
+                        } label: {
+                            Text("Simular finalización").font(nunito(13, "Black")).foregroundStyle(purple)
+                                .frame(minHeight: 44, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("Suma puntos de prueba")
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
             }
-
-            HStack(spacing: 9) {
-                Text("+\(mission.points) pts rank")
-                    .font(boardFont(11)).foregroundStyle(MissionBoardColor.reward)
-                    .padding(.horizontal, 7).padding(.vertical, 5)
-                    .background(MissionBoardColor.reward.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
-                Text(mission.state.title).font(nunito(12, "Black")).foregroundStyle(tone)
-            }
-
-            if simulated {
-                Label("Simulación completada", systemImage: "checkmark")
-                    .font(nunito(12, "Black")).foregroundStyle(MissionBoardColor.active)
-                    .frame(minHeight: 44)
-            } else {
-                Button {
-                    if marked.insert(key).inserted { points += mission.points }
-                } label: {
-                    Label("Simular finalización", systemImage: "play.fill")
-                        .font(nunito(12, "Black")).foregroundStyle(MissionBoardColor.active)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .modifier(MissionPanel(fill: MissionBoardColor.control, border: MissionBoardColor.stroke))
-                }
-                .buttonStyle(.plain)
-                .accessibilityHint("Suma puntos de prueba")
-            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .modifier(MissionPanel(fill: MissionBoardColor.panel, border: MissionBoardColor.stroke))
+    }
+
+    private func missionStatus(_ mission: Mission) -> some View {
+        Text(mission.state.title)
+            .font(nunito(12)).foregroundStyle(slate)
+    }
+
+    private func missionReward(_ points: Int) -> some View {
+        Text("+\(points) pts")
+            .font(nunito(12, "Black")).foregroundStyle(purple)
+            .accessibilityLabel("\(points) puntos de ranking")
     }
 
     private func missionIcon(_ id: String) -> String {
