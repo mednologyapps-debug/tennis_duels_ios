@@ -540,72 +540,164 @@ private struct Dashboard: View {
     @State private var duelTab: DuelGroup?
     @State private var reporting: Duel?
     @State private var challengeMode = false
+    @State private var sentDate: Date?
     @State private var decision: DuelDecision?
+
+    private var showingDetail: Bool { rival != nil || reporting != nil }
 
     var body: some View {
         VStack(spacing: 0) {
             header
-            ScrollView {
-                VStack(spacing: 20) {
-                    if let error = session.error {
-                        HStack {
-                            Text(error).font(nunito(13)).foregroundStyle(rose)
-                            Button("Reintentar") { Task { await session.refresh() } }.foregroundStyle(purple)
-                        }
-                    }
-                    if session.busy && session.ranking == nil {
-                        ProgressView().tint(purple).frame(maxWidth: .infinity).padding()
-                    }
-                    switch tab {
-                    case .home: home
-                    case .ranking, .challenge: ranking
-                    default: duels
-                    }
-                }
-                .frame(maxWidth: 620)
-                .padding(16)
-                .padding(.bottom, 12)
-                .frame(maxWidth: .infinity)
-            }
-            .refreshable { await session.refresh() }
-            .id(tab)
-            navigation
-        }
-        .sheet(item: $rival, onDismiss: { challengeMode = false }) { selected in
-            ScrollView {
-                VStack(spacing: 18) {
-                    HStack {
-                        Button("Cerrar") { rival = nil }.foregroundStyle(purple)
-                        Spacer()
-                        Logo()
-                    }
-                    hero(selected, rank: selected.ranking)
-                    if selected.id != player.id {
-                        if challengeMode {
-                            ChallengePanel(player: player, rival: selected, session: session) {
-                                rival = nil
-                                challengeMode = false
-                                duelTab = .active
-                                tab = .duels
+            ZStack {
+                ScrollView {
+                    page {
+                        if let error = session.error, !showingDetail {
+                            HStack {
+                                Text(error).font(nunito(13)).foregroundStyle(rose)
+                                Button("Reintentar") { Task { await session.refresh() } }.foregroundStyle(purple)
                             }
-                        } else {
-                            PrimaryButton(label: "Retar a \(selected.name)") { challengeMode = true }
+                        }
+                        if session.busy && session.ranking == nil {
+                            ProgressView().tint(purple).frame(maxWidth: .infinity).padding()
+                        }
+                        switch tab {
+                        case .home: home
+                        case .ranking, .challenge: ranking
+                        default: duels
                         }
                     }
                 }
-                .padding(16)
+                .refreshable { await session.refresh() }
+                .id(tab)
+                .opacity(showingDetail ? 0 : 1)
+                .allowsHitTesting(!showingDetail)
+                .accessibilityHidden(showingDetail)
+
+                if let duel = reporting {
+                    ScrollView {
+                        page {
+                            backLink("Volver a Retos") { reporting = nil }
+                                .disabled(session.busy)
+                            ResultEditor(duel: duel, session: session, done: { reporting = nil })
+                        }
+                    }
+                    .scrollDismissesKeyboard(.interactively)
+                    .id("result-\(duel.id)")
+                } else if let selected = rival {
+                    ScrollView {
+                        page {
+                            if let sentDate {
+                                challengeSent(selected, date: sentDate)
+                            } else if challengeMode {
+                                backLink("Volver al perfil") { challengeMode = false }.disabled(session.busy)
+                                ChallengePanel(player: player, rival: selected, session: session) { date in
+                                    sentDate = date
+                                }
+                            } else {
+                                backLink(tab == .duels ? "Volver a Retos" : "Volver a Rivales") { rival = nil }
+                                hero(selected, rank: selected.ranking)
+                                playerDetails(selected)
+                                if selected.id != player.id {
+                                    PrimaryButton(label: "Retar 1 vs 1") { challengeMode = true }
+                                }
+                            }
+                        }
+                    }
+                    .scrollDismissesKeyboard(.interactively)
+                    .id(sentDate != nil ? "sent-\(selected.id)" :
+                        challengeMode ? "challenge-\(selected.id)" : "rival-\(selected.id)")
+                }
             }
-            .background { Backdrop() }
-            .foregroundStyle(ink)
-        }
-        .sheet(item: $reporting) { duel in
-            ResultEditor(duel: duel, session: session)
+            navigation
         }
         .alert(item: $decision) { item in
             Alert(title: Text(item.action == .cancel ? "¿Cancelar este reto?" : "¿Rechazar este reto?"),
                   primaryButton: .destructive(Text(item.action == .cancel ? "Cancelar reto" : "Rechazar")) {
                       Task { _ = await session.duelAction(item.action, on: item.duel) }
                   }, secondaryButton: .cancel(Text("Volver")))
+        }
+    }
+
+    private func showTab(_ route: DashboardTab) {
+        rival = nil
+        reporting = nil
+        challengeMode = false
+        sentDate = nil
+        tab = route
+    }
+
+    private func page<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 20, content: content)
+            .frame(maxWidth: 620)
+            .padding(16).padding(.bottom, 12)
+            .frame(maxWidth: .infinity)
+    }
+
+    private func backLink(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: "chevron.left")
+                .font(nunito(13, "Black")).foregroundStyle(purple)
+                .padding(.horizontal, 12).frame(minHeight: 44)
+                .background(.white.opacity(0.85), in: Capsule())
+        }.buttonStyle(.plain)
+    }
+
+    private func challengeSent(_ selected: Player, date: Date) -> some View {
+        Card {
+            VStack(spacing: 14) {
+                Image(systemName: "checkmark").font(.system(size: 26, weight: .bold)).foregroundStyle(mint)
+                    .frame(width: 60, height: 60).background(mint.opacity(0.13), in: Circle())
+                    .accessibilityHidden(true)
+                Text("¡Reto enviado!").font(nunito(24, "Black")).accessibilityAddTraits(.isHeader)
+                Text("\(selected.name) ya puede ver tu desafío en Mis retos y aceptarlo o rechazarlo.")
+                    .font(nunito(14)).foregroundStyle(slate).multilineTextAlignment(.center)
+                Label(date.formatted(date: .abbreviated, time: .shortened), systemImage: "clock")
+                    .font(nunito(12, "Black")).foregroundStyle(purple)
+                PrimaryButton(label: "Ver mis retos") {
+                    showTab(.duels)
+                    duelTab = .active
+                }
+                Button("Volver al perfil") {
+                    sentDate = nil
+                    challengeMode = false
+                }.font(nunito(14, "Black")).frame(minHeight: 44).foregroundStyle(purple)
+            }.padding(22).frame(maxWidth: .infinity)
+        }
+    }
+
+    private func playerDetails(_ selected: Player) -> some View {
+        let difference = selected.score - player.score
+        return Card {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("FICHA DEL JUGADOR").font(nunito(14, "Black")).padding(.bottom, 4)
+                playerDetail("trophy", "Rank points", selected.score.formatted(), gold)
+                playerDetail("tag", "Código", selected.playerCode ?? "—", purple)
+                playerDetail("calendar", "Miembro desde", membershipDate(selected.createdAt), mint,
+                             divider: selected.id != player.id)
+                if selected.id != player.id {
+                    playerDetail("chart", "Diferencia contigo", "\(difference > 0 ? "+" : "")\(difference) pts", blue,
+                                 valueColor: difference > 0 ? rose : mint, divider: false)
+                }
+            }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func playerDetail(_ icon: String, _ title: String, _ value: String, _ color: Color,
+                              valueColor: Color = ink, divider: Bool = true) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Group {
+                    if icon == "tag" { Text("#").font(nunito(18, "Black")).foregroundStyle(color) }
+                    else { Glyph(icon, 17, color) }
+                }
+                .frame(width: 34, height: 34)
+                .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                Text(title).font(nunito(13))
+                Spacer(minLength: 6)
+                Text(value).font(nunito(13, "Black")).foregroundStyle(valueColor)
+                    .multilineTextAlignment(.trailing)
+            }.padding(.vertical, 10)
+            if divider { Divider().overlay(purple.opacity(0.07)) }
         }
     }
 
@@ -623,7 +715,7 @@ private struct Dashboard: View {
                     }
                     .accessibilityLabel("Mi cuenta")
                     Spacer()
-                    Button { tab = .duels } label: {
+                    Button { showTab(.duels) } label: {
                         Glyph("bell", 21, ink)
                             .frame(width: 40, height: 40)
                             .background(glass, in: Circle())
@@ -634,7 +726,7 @@ private struct Dashboard: View {
                     .buttonStyle(.plain)
                 }
             }
-            if tab != .duels {
+            if tab != .duels && !showingDetail {
                 HStack(spacing: 4) {
                     segment("YO", icon: "user", route: .home)
                     segment("RIVALES", icon: "users", route: .ranking)
@@ -668,9 +760,9 @@ private struct Dashboard: View {
     private var navigation: some View {
         HStack(spacing: 0) {
             ForEach(DashboardTab.allCases, id: \.self) { item in
-                let active = tab == item
+                let active = (challengeMode ? DashboardTab.challenge : tab) == item
                 let color = item == .tournaments ? slate.opacity(0.50) : active || item == .challenge ? purple : slate
-                Button { tab = item } label: {
+                Button { showTab(item) } label: {
                     VStack(spacing: 4) {
                         if item == .challenge {
                             Glyph(item.icon, 26, .white).frame(width: 48, height: 48)
@@ -1103,6 +1195,17 @@ private enum DuelGroup: String, CaseIterable {
     }
 }
 
+private func membershipDate(_ raw: String?) -> String {
+    guard let raw else { return "—" }
+    let parser = ISO8601DateFormatter()
+    parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    guard let date = parser.date(from: raw) ?? ISO8601DateFormatter().date(from: raw) else { return "—" }
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "es_PE")
+    formatter.dateStyle = .long
+    return formatter.string(from: date)
+}
+
 private func duelDate(_ value: String?, relative: Bool = false) -> String {
     guard let value else { return "—" }
     let parser = ISO8601DateFormatter()
@@ -1301,7 +1404,7 @@ private struct DuelTile: View {
 private struct ResultEditor: View {
     let duel: Duel
     @ObservedObject var session: SessionModel
-    @Environment(\.dismiss) private var dismiss
+    let done: () -> Void
     @State private var mine = Array(repeating: "", count: 5)
     @State private var theirs = Array(repeating: "", count: 5)
 
@@ -1322,13 +1425,9 @@ private struct ResultEditor: View {
     }
 
     var body: some View {
-        ScrollView {
+        Card {
             VStack(alignment: .leading, spacing: 16) {
-                HStack {
-                    Text("Registrar resultado").font(nunito(22, "Black"))
-                    Spacer()
-                    Button("Cerrar") { dismiss() }.disabled(session.busy)
-                }
+                Text("Registrar resultado").font(nunito(22, "Black")).accessibilityAddTraits(.isHeader)
                 Text("Completa los sets jugados. Cada set se gana a 11 con dos puntos de diferencia.")
                     .font(nunito(13)).foregroundStyle(slate)
                 HStack {
@@ -1347,12 +1446,10 @@ private struct ResultEditor: View {
                 PrimaryButton(label: session.busy ? "Guardando…" : "Enviar resultado",
                               enabled: validated != nil && !session.busy) {
                     guard let games = validated else { return }
-                    Task { if await session.report(games, on: duel) { dismiss() } }
+                    Task { if await session.report(games, on: duel) { done() } }
                 }
             }.padding(22)
         }
-        .background { Backdrop() }
-        .foregroundStyle(ink)
         .onAppear {
             if duel.actions?.editReport == true || duel.actions?.confirm == true {
                 for (index, row) in (duel.games ?? []).prefix(5).enumerated() {
@@ -1373,63 +1470,62 @@ private struct ResultEditor: View {
 
 @MainActor
 private struct ChallengePanel: View {
+    private enum Field { case mode, venue }
     let player: Player
     let rival: Player
     @ObservedObject var session: SessionModel
-    var done: () -> Void
+    var done: (Date) -> Void
     @State private var catalog: DuelCatalog?
     @State private var rivalId: Int?
     @State private var mode = 0
     @State private var type = 0
     @State private var venue = 0
-    @State private var wager = ""
+    @State private var wager = "50"
     @State private var date = Date().addingTimeInterval(3600)
     @State private var failure: String?
     @State private var reload = 0
+    @State private var expanded: Field?
 
     var body: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 13) {
-                Text("Desafiar a \(rival.name)").font(nunito(20, "Black"))
-                if let catalog {
-                    Picker("Tipo de partida", selection: $type) {
-                        Text("Selecciona").tag(0)
-                        ForEach(catalog.matchTypes) { Text($0.name).tag($0.id) }
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Retar 1 vs 1").font(nunito(24, "Black")).accessibilityAddTraits(.isHeader)
+                Text("Configura los detalles del partido y envía tu desafío.").font(nunito(14)).foregroundStyle(slate)
+            }
+            matchup
+            if let catalog {
+                let selectedType = catalog.matchTypes.first { $0.id == type }
+                let ranked = selectedType == nil || selectedType?.affectsScore == true
+                let cap = max(catalog.rules.minWagerCap, min(player.score, rival.score))
+                let score = ranked ? Int(wager) : 0
+                if ranked, let score, score > 0 {
+                    Card {
+                        HStack {
+                            points("SI GANAS", "+\(score) pts", mint)
+                            Rectangle().fill(purple.opacity(0.10)).frame(width: 1, height: 36)
+                            points("SI PIERDES", "−\(score) pts", rose)
+                        }.padding(12)
                     }
-                    Picker("Modalidad", selection: $mode) {
-                        Text("Selecciona").tag(0)
-                        ForEach(catalog.modalities) { Text($0.name).tag($0.id) }
+                } else if selectedType != nil && !ranked {
+                    Card {
+                        HStack(spacing: 9) {
+                            Image(systemName: "hand.raised").foregroundStyle(purple).accessibilityHidden(true)
+                            Text("Partido amistoso: se registra el resultado sin mover puntos.")
+                                .font(nunito(13)).foregroundStyle(slate)
+                        }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    Picker("Lugar", selection: $venue) {
-                        Text("Selecciona").tag(0)
-                        ForEach(catalog.venues) { Text($0.name).tag($0.id) }
-                    }
-                    DatePicker("Fecha y hora", selection: $date, in: Date()...)
-                    let ranked = catalog.matchTypes.first(where: { $0.id == type })?.affectsScore == true
-                    let cap = max(catalog.rules.minWagerCap, min(player.score, rival.score))
-                    if ranked {
-                        FormField(label: "Apuesta (máx. \(cap) pts)", icon: "coins") {
-                            TextField("0", text: $wager).keyboardType(.numberPad)
-                        }
-                    }
-                    let score = ranked ? Int(wager.isEmpty ? "0" : wager) : 0
-                    if let error = session.error { Text(error).foregroundStyle(rose) }
-                    PrimaryButton(label: session.busy ? "Enviando…" : "Enviar reto",
-                                  enabled: !session.busy && mode > 0 && venue > 0 && type > 0 &&
-                                  rivalId != nil && date > Date() && (0...cap).contains(score ?? -1)) {
-                        guard let rivalId, let score else { return }
-                        Task {
-                            if await session.challenge(rivalId: rivalId, mode: mode, venue: venue,
-                                                       type: type, date: date, wager: score) { done() }
-                        }
-                    }
-                } else if let failure {
-                    Text(failure).foregroundStyle(rose)
-                    Button("Reintentar") { reload += 1 }
-                } else {
-                    ProgressView().tint(purple)
                 }
-            }.font(nunito(14)).padding(17).frame(maxWidth: .infinity, alignment: .leading)
+                challengeForm(catalog, ranked: ranked, cap: cap, score: score)
+            } else if let failure {
+                Card {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(failure).foregroundStyle(rose)
+                        Button("Reintentar") { reload += 1 }
+                    }.font(nunito(14)).padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else {
+                ProgressView("Cargando opciones…").tint(purple).frame(maxWidth: .infinity).padding()
+            }
         }
         .task(id: reload) {
             failure = nil
@@ -1441,6 +1537,146 @@ private struct ChallengePanel: View {
                 return
             } catch {
                 failure = "No se pudo cargar la información del reto."
+            }
+        }
+    }
+
+    private var matchup: some View {
+        Card(gradient: true, radius: 26) {
+            HStack(alignment: .top, spacing: 8) {
+                challenger(player, label: "TÚ")
+                Text("VS").font(nunito(14, "Black")).foregroundStyle(purple)
+                    .frame(width: 42, height: 42).background(.white, in: Circle())
+                    .overlay { Circle().strokeBorder(purple.opacity(0.12), lineWidth: 2) }
+                    .padding(.top, 40)
+                challenger(rival, label: "RIVAL")
+            }.padding(16)
+        }
+    }
+
+    private func challenger(_ contestant: Player, label: String) -> some View {
+        VStack(spacing: 5) {
+            Text(label).font(nunito(10, "Black")).tracking(1).foregroundStyle(slate)
+            Avatar(name: contestant.avatar, size: 63)
+                .overlay(alignment: .bottom) {
+                    Text("LV \(contestant.levelNumber)").font(nunito(9, "Black")).foregroundStyle(.white)
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(purple, in: Capsule())
+                }.padding(.bottom, 3)
+            Text(contestant.fullName).font(nunito(13, "Black")).lineLimit(2).multilineTextAlignment(.center)
+            if let style = contestant.playingStyle { Text(style.name).font(nunito(11)).foregroundStyle(purple) }
+            HStack(spacing: 4) {
+                CountryFlag(player: contestant, width: 13)
+                Text("\(contestant.score) pts").font(nunito(11)).foregroundStyle(slate)
+            }
+        }.frame(maxWidth: .infinity)
+    }
+
+    private func points(_ title: String, _ value: String, _ color: Color) -> some View {
+        VStack(spacing: 3) {
+            Text(title).font(nunito(10, "Black")).foregroundStyle(slate)
+            Text(value).font(nunito(16, "Black")).foregroundStyle(color)
+        }.frame(maxWidth: .infinity)
+    }
+
+    private func challengeForm(_ catalog: DuelCatalog, ranked: Bool, cap: Int, score: Int?) -> some View {
+        Card {
+            VStack(alignment: .leading, spacing: 13) {
+                section("1", "TIPO DE PARTIDA")
+                ForEach(catalog.matchTypes) { option in
+                    let selected = type == option.id
+                    Button { type = option.id } label: {
+                        HStack(spacing: 10) {
+                            Group {
+                                if option.affectsScore == true { Glyph("chart", 18) }
+                                else { Image(systemName: "hand.raised").foregroundStyle(purple).accessibilityHidden(true) }
+                            }.frame(width: 36, height: 36).background(purple.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+                            Text(option.name).font(nunito(14, "Black")).foregroundStyle(ink)
+                            Spacer()
+                            Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                                .foregroundStyle(selected ? purple : slate.opacity(0.40)).accessibilityHidden(true)
+                        }.padding(9).frame(minHeight: 52)
+                            .background(selected ? purple.opacity(0.08) : .white, in: RoundedRectangle(cornerRadius: 13))
+                            .overlay { RoundedRectangle(cornerRadius: 13).strokeBorder(selected ? purple : slate.opacity(0.10)) }
+                    }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+                }
+                section("2", "DETALLES").padding(.top, 5)
+                selector("Modalidad", icon: "trophy", field: .mode, selection: $mode,
+                         options: catalog.modalities.map { ($0.id, $0.name) })
+                selector("Ubicación / Club", icon: "mapPin", field: .venue, selection: $venue,
+                         options: catalog.venues.map { ($0.id, $0.name) })
+                if let address = catalog.venues.first(where: { $0.id == venue })?.location, !address.isEmpty {
+                    Text(address).font(nunito(11)).foregroundStyle(slate)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    fieldLabel("Fecha y hora", icon: "clock")
+                    DatePicker("Fecha y hora", selection: $date, in: Date()...)
+                        .labelsHidden().frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8).background(.white, in: RoundedRectangle(cornerRadius: 12))
+                }
+                if ranked {
+                    FormField(label: "Apuesta (pts)", icon: "coins") {
+                        TextField("0", text: $wager).keyboardType(.numberPad)
+                    }
+                    Text("Máximo \(cap) pts. Quien pierde nunca baja de 0.")
+                        .font(nunito(11)).foregroundStyle(slate)
+                }
+                if let error = session.error { Text(error).font(nunito(13)).foregroundStyle(rose) }
+                PrimaryButton(label: session.busy ? "Enviando…" : "Enviar reto",
+                              enabled: !session.busy && mode > 0 && venue > 0 && type > 0 &&
+                              rivalId != nil && date > Date() && (0...cap).contains(score ?? -1)) {
+                    guard let rivalId, let score else { return }
+                    Task {
+                        if await session.challenge(rivalId: rivalId, mode: mode, venue: venue,
+                                                   type: type, date: date, wager: score) { done(date) }
+                    }
+                }
+            }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func section(_ number: String, _ title: String) -> some View {
+        HStack(spacing: 8) {
+            Text(number).font(nunito(11, "Black")).foregroundStyle(purple)
+                .frame(width: 24, height: 24).background(purple.opacity(0.09), in: RoundedRectangle(cornerRadius: 7))
+            Text(title).font(nunito(13, "Black")).tracking(0.4)
+        }.accessibilityAddTraits(.isHeader)
+    }
+
+    private func fieldLabel(_ title: String, icon: String) -> some View {
+        HStack(spacing: 7) { Glyph(icon, 16); Text(title).font(nunito(13, "Black")) }
+    }
+
+    private func selector(_ title: String, icon: String, field: Field, selection: Binding<Int>,
+                          options: [(Int, String)]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            fieldLabel(title, icon: icon)
+            Button { expanded = expanded == field ? nil : field } label: {
+                HStack {
+                    Text(options.first { $0.0 == selection.wrappedValue }?.1 ?? "Selecciona")
+                        .font(nunito(14)).foregroundStyle(ink)
+                    Spacer()
+                    Image(systemName: expanded == field ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 12, weight: .semibold)).foregroundStyle(slate)
+                }.padding(.horizontal, 12).frame(minHeight: 46)
+                    .background(.white, in: RoundedRectangle(cornerRadius: 12))
+            }.buttonStyle(.plain).accessibilityLabel(title)
+                .accessibilityValue(options.first { $0.0 == selection.wrappedValue }?.1 ?? "Sin seleccionar")
+            if expanded == field {
+                ForEach(options.indices, id: \.self) { index in
+                    let option = options[index]
+                    Button {
+                        selection.wrappedValue = option.0
+                        expanded = nil
+                    } label: {
+                        HStack {
+                            Text(option.1).font(nunito(13)).foregroundStyle(ink)
+                            Spacer()
+                            if selection.wrappedValue == option.0 { Image(systemName: "checkmark").foregroundStyle(purple) }
+                        }.padding(.horizontal, 12).frame(minHeight: 44)
+                            .background(purple.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                    }.buttonStyle(.plain)
+                }
             }
         }
     }
