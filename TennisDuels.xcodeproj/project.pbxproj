@@ -85,6 +85,7 @@
             isa = XCBuildConfiguration;
             baseConfigurationReference = A20000000000000000000005;
             buildSettings = {
+                ALWAYS_SEARCH_USER_PATHS = NO;
                 CODE_SIGN_STYLE = Automatic;
                 CURRENT_PROJECT_VERSION = 1;
                 INFOPLIST_FILE = TennisDuels/Info.plist;
@@ -101,6 +102,7 @@
             isa = XCBuildConfiguration;
             baseConfigurationReference = A20000000000000000000005;
             buildSettings = {
+                ALWAYS_SEARCH_USER_PATHS = NO;
                 CODE_SIGN_STYLE = Automatic;
                 CURRENT_PROJECT_VERSION = 1;
                 INFOPLIST_FILE = TennisDuels/Info.plist;
