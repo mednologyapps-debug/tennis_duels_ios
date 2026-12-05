@@ -55,6 +55,7 @@ final class SessionModel: ObservableObject {
     }
 }
 
+@MainActor
 struct AccessView: View {
     @StateObject private var session = SessionModel()
     @State private var email = ""
