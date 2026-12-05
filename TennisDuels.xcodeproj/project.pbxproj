@@ -88,6 +88,8 @@
                 ALWAYS_SEARCH_USER_PATHS = NO;
                 CODE_SIGN_STYLE = Automatic;
                 CURRENT_PROJECT_VERSION = 1;
+                DEBUG_INFORMATION_FORMAT = dwarf;
+                GCC_GENERATE_DEBUGGING_SYMBOLS = YES;
                 INFOPLIST_FILE = TennisDuels/Info.plist;
                 MARKETING_VERSION = 0.1.0;
                 PRODUCT_BUNDLE_IDENTIFIER = com.mednologyapps.tennisduels;
