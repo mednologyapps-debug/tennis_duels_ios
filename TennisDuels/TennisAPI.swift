@@ -283,11 +283,6 @@ struct TennisAPI {
         return try decoder.decode(type, from: data)
     }
 
-    func missionAwards(token: String) async throws -> Set<String> {
-        struct Response: Decodable { let awarded: [String] }
-        return Set(try decode(Response.self, await request("missions", token: token)).awarded)
-    }
-
     func logout(token: String) async throws {
         _ = try await request("logout", method: "POST", token: token)
     }
