@@ -134,6 +134,7 @@ struct Duel: Decodable, Identifiable {
     let matchType: DuelType?
     let actions: Actions?
     let scheduledAt: String?
+    let completedAt: String?
     let updatedAt: String?
     let createdAt: String?
     let wageredScore: Int?
@@ -280,6 +281,11 @@ struct TennisAPI {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         return try decoder.decode(type, from: data)
+    }
+
+    func missionAwards(token: String) async throws -> Set<String> {
+        struct Response: Decodable { let awarded: [String] }
+        return Set(try decode(Response.self, await request("missions", token: token)).awarded)
     }
 
     func logout(token: String) async throws {

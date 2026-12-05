@@ -49,12 +49,14 @@ final class SessionModel: ObservableObject {
         guard let token, !busy else { return }
         await run {
             if profile?.player != nil {
+                duels = try await api.duels(token: token)
                 async let board = api.ranking(token: token)
                 async let stats = api.summary(token: token)
-                async let matches = api.duels(token: token)
-                ranking = try await board
-                summary = try await stats
-                duels = try await matches
+                async let account = api.profile(token: token)
+                let (latestRanking, latestSummary, latestProfile) = try await (board, stats, account)
+                ranking = latestRanking
+                summary = latestSummary
+                profile = latestProfile
             } else {
                 styles = try await api.styles(token: token)
             }
@@ -65,7 +67,7 @@ final class SessionModel: ObservableObject {
         guard let token, !busy else { return false }
         await run { try await api.duelAction(action, id: duel.id, token: token) }
         guard error == nil else { return false }
-        await reloadAfterDuel()
+        await refresh()
         return true
     }
 
@@ -73,7 +75,7 @@ final class SessionModel: ObservableObject {
         guard let token, !busy else { return false }
         await run { try await api.report(games, id: duel.id, token: token) }
         guard error == nil else { return false }
-        await reloadAfterDuel()
+        await refresh()
         return true
     }
 
@@ -94,10 +96,14 @@ final class SessionModel: ObservableObject {
         return true
     }
 
-    private func reloadAfterDuel() async {
-        guard let token else { return }
-        await run { profile = try await api.profile(token: token) }
-        if error == nil { await refresh() }
+    func missionAwards() async throws -> Set<String>? {
+        guard let active = token else { return nil }
+        do {
+            let awards = try await api.missionAwards(token: active)
+            return token == active ? awards : nil
+        } catch let error as APIError where error.status == 404 {
+            return nil
+        }
     }
 
     func logout() async {
@@ -542,8 +548,9 @@ private struct Dashboard: View {
     @State private var challengeMode = false
     @State private var sentDate: Date?
     @State private var decision: DuelDecision?
+    @State private var progressionPage: ProgressionPage?
 
-    private var showingDetail: Bool { rival != nil || reporting != nil }
+    private var showingDetail: Bool { rival != nil || reporting != nil || progressionPage != nil }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -573,7 +580,17 @@ private struct Dashboard: View {
                 .allowsHitTesting(!showingDetail)
                 .accessibilityHidden(showingDetail)
 
-                if let duel = reporting {
+                if let progressionPage {
+                    ScrollView {
+                        page {
+                            backLink("Volver a Inicio") { self.progressionPage = nil }
+                            switch progressionPage {
+                            case .energy: EnergyCheckout()
+                            case .missions: MissionCatalog(session: session, player: player)
+                            }
+                        }
+                    }.id(progressionPage)
+                } else if let duel = reporting {
                     ScrollView {
                         page {
                             backLink("Volver a Retos") { reporting = nil }
@@ -623,6 +640,7 @@ private struct Dashboard: View {
         reporting = nil
         challengeMode = false
         sentDate = nil
+        progressionPage = nil
         tab = route
     }
 
@@ -804,11 +822,15 @@ private struct Dashboard: View {
                 hero(player, rank: session.ranking?.player.ranking)
                 Card {
                     HStack(spacing: 0) {
-                        metric("RANK POINTS", String(player.score), "trophy", gold)
+                        metric("PUNTOS RANK", String(player.score), "trophy", gold)
                         Rectangle().fill(purple.opacity(0.10)).frame(width: 1, height: 77)
-                        metric("ENERGÍA", "—", "bolt", blue)
+                        Button { progressionPage = .energy } label: {
+                            metric("ENERGÍA", "Recargar", "bolt", blue)
+                        }.buttonStyle(.plain).accessibilityLabel("Recargar energía")
                         Rectangle().fill(purple.opacity(0.10)).frame(width: 1, height: 77)
-                        metric("RETO DIARIO", "—", "calendarCheck", mint)
+                        Button { progressionPage = .missions } label: {
+                            metric("RETOS DIARIOS", "Ver 7 retos", "calendarCheck", mint)
+                        }.buttonStyle(.plain).accessibilityLabel("Ver los siete retos diarios")
                     }
                     .padding(12)
                 }
@@ -1678,6 +1700,216 @@ private struct ChallengePanel: View {
                     }.buttonStyle(.plain)
                 }
             }
+        }
+    }
+}
+
+private enum ProgressionPage: Hashable { case energy, missions }
+
+private struct EnergyCheckout: View {
+    private enum Step { case packs, review, complete }
+    @State private var step: Step = .packs
+    @State private var amount = 3
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Recargar energía").font(nunito(24, "Black")).accessibilityAddTraits(.isHeader)
+            Text("Modo demostración · Sin cobros").font(nunito(13, "Black")).foregroundStyle(purple)
+
+            Card {
+                VStack(alignment: .leading, spacing: 13) {
+                    switch step {
+                    case .packs:
+                        Text("Elige una recarga").font(nunito(17, "Black"))
+                        ForEach([1, 3, 5], id: \.self) { pack in packOption(pack) }
+                        PrimaryButton(label: "Continuar") { step = .review }
+                    case .review:
+                        Text("Resumen de compra").font(nunito(17, "Black"))
+                        checkoutLine("Recarga", "+\(amount) energía")
+                        checkoutLine("Método de pago", "Pendiente de integración")
+                        checkoutLine("Total a cobrar en demo", "0")
+                        PrimaryButton(label: "Simular compra") { step = .complete }
+                        Button("Cambiar recarga") { step = .packs }
+                            .font(nunito(14, "Black")).foregroundStyle(purple).frame(minHeight: 44)
+                    case .complete:
+                        Text("Simulación completada").font(nunito(20, "Black"))
+                        Text("Probaste una recarga de \(amount) unidades. La demostración mantiene tu saldo actual.")
+                            .font(nunito(14)).foregroundStyle(slate)
+                        PrimaryButton(label: "Ver recargas") { step = .packs }
+                    }
+                }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func packOption(_ pack: Int) -> some View {
+        let selected = pack == amount
+        return Button { amount = pack } label: {
+            HStack(spacing: 11) {
+                Glyph("bolt", 19, blue)
+                Text("+\(pack) energía").font(nunito(15, "Black")).foregroundStyle(ink)
+                Spacer()
+                Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                    .foregroundStyle(selected ? purple : slate.opacity(0.45)).accessibilityHidden(true)
+            }
+            .padding(.horizontal, 13).frame(minHeight: 50)
+            .background(selected ? purple.opacity(0.08) : .white, in: RoundedRectangle(cornerRadius: 12))
+            .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(selected ? purple : slate.opacity(0.12)) }
+        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func checkoutLine(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .top) {
+            Text(label).foregroundStyle(slate)
+            Spacer(minLength: 8)
+            Text(value).multilineTextAlignment(.trailing)
+        }.font(nunito(13, "Black"))
+    }
+}
+
+@MainActor
+private struct MissionCatalog: View {
+    @ObservedObject var session: SessionModel
+    let player: Player
+    @State private var awarded: Set<String> = []
+    @State private var revision = 0
+    @State private var issue = false
+    @State private var serverAwards: Bool?
+
+    private enum State {
+        case awarded, complete, pending, unavailable
+        var title: String {
+            switch self {
+            case .awarded: return "Puntos acreditados"
+            case .complete: return "Completado"
+            case .pending: return "Pendiente"
+            case .unavailable: return "Validación pendiente"
+            }
+        }
+        var color: Color {
+            switch self {
+            case .complete, .awarded: return mint
+            case .pending: return purple
+            case .unavailable: return slate
+            }
+        }
+    }
+
+    private struct Mission: Identifiable {
+        let id: String
+        let title: String
+        let detail: String
+        let points: Int
+        let state: State
+    }
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+            let missions = dailyMissions(now: context.date)
+            let complete = missions.filter { $0.state == .complete || $0.state == .awarded }.count
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Retos diarios").font(nunito(24, "Black")).accessibilityAddTraits(.isHeader)
+                Text("\(complete) de \(missions.count) completados · Día de Lima")
+                    .font(nunito(14)).foregroundStyle(slate)
+                if serverAwards == false {
+                    Text("Acreditación de puntos pendiente de activar en el servidor.")
+                        .font(nunito(12)).foregroundStyle(slate)
+                }
+                ForEach(missions, content: missionCard)
+
+                Text("Hitos únicos").font(nunito(19, "Black")).accessibilityAddTraits(.isHeader)
+                ForEach(milestones, content: missionCard)
+
+                if let error = session.error ?? (issue ? "No se pudo consultar la acreditación de puntos." : nil) {
+                    Text(error).font(nunito(13)).foregroundStyle(rose)
+                }
+                Button("Actualizar progreso") {
+                    Task {
+                        await session.refresh()
+                        revision += 1
+                    }
+                }
+                    .font(nunito(14, "Black")).foregroundStyle(purple).disabled(session.busy)
+                    .frame(minHeight: 44)
+            }
+            .task(id: "\(limaDay(context.date))-\(session.duels.count)-\(revision)") {
+                issue = false
+                do {
+                    let result = try await session.missionAwards()
+                    awarded = result ?? []
+                    serverAwards = result != nil
+                } catch is CancellationError { return }
+                catch { awarded = []; issue = true }
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var limaCalendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/Lima") ?? TimeZone(secondsFromGMT: -18_000) ?? .current
+        return calendar
+    }
+
+    private func limaDay(_ date: Date) -> Date {
+        limaCalendar.startOfDay(for: date)
+    }
+
+    private func status(_ id: String, _ done: Bool?) -> State {
+        if awarded.contains(id) { return .awarded }
+        return done.map { $0 ? .complete : .pending } ?? .unavailable
+    }
+
+    private func dailyMissions(now: Date) -> [Mission] {
+        let lima = limaCalendar
+        let today = session.duels.filter { duel in
+            guard duel.statusLabel == "completed", let raw = duel.completedAt, let date = completionDate(raw) else {
+                return false
+            }
+            return lima.isDate(date, inSameDayAs: now)
+        }
+        let uniqueRivals = Set(today.compactMap { $0.opponent?.id }).count
+        let userId = session.profile?.id
+        let rankedWin = today.contains { duel in
+            userId != nil && duel.ranked && duel.winnerId == userId
+        }
+        return [
+            Mission(id: "D01", title: "Completa un duelo rankeado", detail: "Termina un duelo rankeado y confirma el resultado.", points: 15, state: status("D01", today.contains(where: \.ranked))),
+            Mission(id: "D02", title: "Completa un duelo amistoso", detail: "Termina un amistoso y confirma el resultado.", points: 15, state: status("D02", today.contains { $0.matchType?.affectsScore == false })),
+            Mission(id: "D04", title: "Entrena durante 20 minutos", detail: "Registra un entrenamiento de al menos 20 minutos.", points: 15, state: status("D04", nil)),
+            Mission(id: "D08", title: "Agrega un nuevo amigo", detail: "La primera solicitud de amistad entre ambas cuentas debe estar aceptada.", points: 5, state: status("D08", nil)),
+            Mission(id: "D09", title: "Completa un partido sin abandonar", detail: "Termina un partido confirmado y sin sanción.", points: 15, state: status("D09", nil)),
+            Mission(id: "D10", title: "Gana un duelo rankeado", detail: "Tu victoria debe quedar confirmada.", points: 15, state: status("D10", rankedWin)),
+            Mission(id: "D11", title: "Juega contra 2 rivales diferentes", detail: "\(min(2, uniqueRivals))/2 rivales en duelos confirmados.", points: 15, state: status("D11", uniqueRivals >= 2))
+        ]
+    }
+
+    private var milestones: [Mission] {
+        let played = (session.summary?.stats.completed ?? 0) > 0 || session.duels.contains { $0.statusLabel == "completed" }
+        return [
+            Mission(id: "H03", title: "Completa tu primer duelo", detail: "Confirma el resultado de tu primer partido.", points: 15, state: status("H03", played)),
+            Mission(id: "H01", title: "Verifica tu número de celular", detail: "Confirma tu número con un código de verificación.", points: 15, state: status("H01", nil)),
+            Mission(id: "H02", title: "Elige tu estilo de juego", detail: "Guarda un estilo válido en tu perfil.", points: 25, state: status("H02", player.playingStyle != nil))
+        ]
+    }
+
+    private func completionDate(_ raw: String) -> Date? {
+        let parser = ISO8601DateFormatter()
+        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return parser.date(from: raw) ?? ISO8601DateFormatter().date(from: raw)
+    }
+
+    private func missionCard(_ mission: Mission) -> some View {
+        Card {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(mission.title).font(nunito(15, "Black"))
+                Text(mission.detail).font(nunito(13)).foregroundStyle(slate)
+                HStack(spacing: 8) {
+                    Text(mission.state.title).font(nunito(11, "Black")).foregroundStyle(mission.state.color)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(mission.state.color.opacity(0.10), in: Capsule())
+                    Text("+\(mission.points) pts rank").font(nunito(11, "Black")).foregroundStyle(purple)
+                }
+            }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }
