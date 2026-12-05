@@ -1,4 +1,4 @@
-# Tennis Duels para iOS
+# Rivalia para iOS
 
 App nativa en Swift y SwiftUI con el diseño del frontend de Tennis Duels. Incluye acceso, registro, alta de jugador, Inicio, Ranking, ficha de rival y consulta de retos. La API comparte el perfil, ranking y actividad. El token se mantiene en memoria.
 

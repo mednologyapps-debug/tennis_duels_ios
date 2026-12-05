@@ -149,7 +149,7 @@ final class SessionModel: ObservableObject {
             if failure.status == 401, token != nil { clearSession() }
             error = failure.detail
         } catch {
-            self.error = "No pudimos conectar con Tennis Duels. Inténtalo de nuevo."
+            self.error = "No pudimos conectar con Rivalia. Inténtalo de nuevo."
         }
     }
 }
@@ -236,19 +236,15 @@ private struct Backdrop: View {
 
 private struct Logo: View {
     var body: some View {
-        HStack(spacing: 8) {
-            Glyph("paddle", 20, .white)
-                .frame(width: 36, height: 36)
-                .background(brandGradient, in: RoundedRectangle(cornerRadius: 12))
-                .shadow(color: purple.opacity(0.36), radius: 4, x: 0, y: 4)
-            HStack(spacing: 0) {
-                Text("Tennis").foregroundStyle(ink)
-                Text("Duels").foregroundStyle(LinearGradient(colors: [purple, rose], startPoint: .leading, endPoint: .trailing))
-            }
-            .font(nunito(20, "Black"))
-            .tracking(-0.5)
+        if let logo = Artwork.image("rivalia_lockup", fileType: "png") {
+            Image(uiImage: logo)
+                .resizable()
+                .scaledToFit()
+                .frame(width: 156, height: 36)
+                .accessibilityLabel("Rivalia")
+        } else {
+            Text("Rivalia").font(nunito(20, "Black")).foregroundStyle(ink)
         }
-        .accessibilityElement(children: .combine)
     }
 }
 
@@ -2423,7 +2419,7 @@ private struct NotificationInbox: View {
             Card {
                 VStack(alignment: .leading, spacing: 9) {
                     Text("Avisos del celular").font(nunito(15, "Black"))
-                    Text("Actívalos para probar los avisos de Tennis Duels en el sistema.")
+                    Text("Actívalos para probar los avisos de Rivalia en el sistema.")
                         .font(nunito(13)).foregroundStyle(slate)
                     if permission == .authorized || permission == .provisional {
                         Text("Avisos activados").font(nunito(13, "Black")).foregroundStyle(mint)
