@@ -1,6 +1,7 @@
 import Foundation
 
 struct PlayerProfile: Decodable {
+    let id: Int?
     let email: String
     let player: Player?
 }
@@ -19,6 +20,8 @@ struct Player: Decodable, Identifiable {
     }
 
     let id: Int
+    let uuid: String?
+    let userId: Int?
     let name: String
     let lastname: String
     let gender: String?
@@ -64,15 +67,99 @@ struct DuelSummary: Decodable {
     let stats: Stats
 }
 
+struct DuelGame: Codable, Hashable {
+    let challengerScore: Int
+    let challengedScore: Int
+
+    var valid: Bool {
+        let high = max(challengerScore, challengedScore)
+        let margin = abs(challengerScore - challengedScore)
+        return min(challengerScore, challengedScore) >= 0 && high <= 99 &&
+            high >= 11 && margin >= 2 && (high == 11 || margin == 2)
+    }
+}
+
+struct DuelCatalog: Decodable {
+    struct Rules: Decodable { let minWagerCap: Int }
+    let modalities: [DuelModality]
+    let venues: [DuelVenue]
+    let matchTypes: [DuelType]
+    let rules: Rules
+}
+
+struct DuelModality: Decodable, Identifiable {
+    let id: Int
+    let name: String
+    let setsToWin: Int?
+}
+
+struct DuelVenue: Decodable, Identifiable {
+    let id: Int
+    let name: String
+    let address: String?
+    let city: String?
+
+    var location: String {
+        [address, city].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
+    }
+}
+
+struct DuelType: Decodable, Identifiable {
+    let id: Int
+    let name: String
+    let affectsScore: Bool?
+}
+
+enum DuelAction: String {
+    case accept, reject, cancel, confirm
+}
+
 struct Duel: Decodable, Identifiable {
+    struct Actions: Decodable {
+        let accept: Bool?
+        let reject: Bool?
+        let cancel: Bool?
+        let report: Bool?
+        let confirm: Bool?
+        let editReport: Bool?
+    }
+
     let id: Int
     let direction: String
     let statusLabel: String
     let challenger: Player?
     let challenged: Player?
-    let venue: Choice?
-    let modality: Choice?
-    var opponent: Player? { direction == "received" ? challenger : challenged }
+    let venue: DuelVenue?
+    let modality: DuelModality?
+    let matchType: DuelType?
+    let actions: Actions?
+    let scheduledAt: String?
+    let updatedAt: String?
+    let createdAt: String?
+    let wageredScore: Int?
+    let games: [DuelGame]?
+    let winnerId: Int?
+    let pointsWon: Int?
+    let pointsLost: Int?
+
+    var opponent: Player? { received ? challenger : challenged }
+    var received: Bool { direction == "received" }
+    var done: Bool { ["completed", "rejected", "cancelled"].contains(statusLabel) }
+    var pending: Bool { actions?.accept == true || actions?.report == true || actions?.confirm == true }
+    var ranked: Bool { matchType?.affectsScore == true }
+
+    var statusText: String {
+        switch statusLabel {
+        case "pending": return "Pendiente"
+        case "accepted": return actions?.report == true ? "Por registrar" : "Programado"
+        case "reported": return "Por confirmar"
+        case "disputed": return "En disputa"
+        case "completed": return "Finalizado"
+        case "rejected": return "Rechazado"
+        case "cancelled": return "Cancelado"
+        default: return "Reto"
+        }
+    }
 }
 
 struct APIError: LocalizedError {
@@ -90,6 +177,10 @@ struct TennisAPI {
     }
 
     private struct LoginResponse: Decodable { let token: String }
+    private struct ServerFailure: Decodable {
+        let message: String?
+        let errors: [String: [String]]?
+    }
 
     private let baseURL: URL?
     var isConfigured: Bool { baseURL != nil }
@@ -156,6 +247,35 @@ struct TennisAPI {
         try decode(Duels.self, await request("duels", token: token)).duels
     }
 
+    func duelAction(_ action: DuelAction, id: Int, token: String) async throws {
+        _ = try await request("duels/\(id)/\(action.rawValue)", method: "PATCH", token: token)
+    }
+
+    func report(_ games: [DuelGame], id: Int, token: String) async throws {
+        let data = try JSONSerialization.data(withJSONObject: ["games": games.map {
+            ["challenger_score": $0.challengerScore, "challenged_score": $0.challengedScore]
+        }])
+        _ = try await request("duels/\(id)/result", method: "POST", token: token, body: data)
+    }
+
+    func rival(uuid: String, token: String) async throws -> Player {
+        struct Response: Decodable { let player: Player }
+        return try decode(Response.self, await request("players/\(uuid)", token: token)).player
+    }
+
+    func catalog(token: String) async throws -> DuelCatalog {
+        try decode(DuelCatalog.self, await request("duels/catalog", token: token))
+    }
+
+    func createDuel(rivalId: Int, mode: Int, venue: Int, type: Int, date: Date, wager: Int, token: String) async throws {
+        let data = try JSONSerialization.data(withJSONObject: [
+            "challenged_id": rivalId, "duel_modality_id": mode, "venue_id": venue,
+            "match_type_id": type, "scheduled_at": ISO8601DateFormatter().string(from: date),
+            "wagered_score": wager
+        ])
+        _ = try await request("duels", method: "POST", token: token, body: data)
+    }
+
     private func decode<T: Decodable>(_ type: T.Type, _ data: Data) throws -> T {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
@@ -194,7 +314,10 @@ struct TennisAPI {
         case 401:
             let detail = token == nil ? "Revisa tu correo y contraseña." : "Tu sesión expiró."
             throw APIError(detail: detail, status: status)
-        case 422: throw APIError(detail: "Revisa los datos ingresados.", status: status)
+        case 403, 409, 422:
+            let failure = try? JSONDecoder().decode(ServerFailure.self, from: data)
+            let detail = failure?.errors?.values.compactMap(\.first).first ?? failure?.message ?? "Revisa los datos ingresados."
+            throw APIError(detail: detail, status: status)
         case 429: throw APIError(detail: "Demasiados intentos. Prueba en un minuto.", status: status)
         default: throw APIError(detail: "El servidor no pudo completar la solicitud.", status: status)
         }
