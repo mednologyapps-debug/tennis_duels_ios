@@ -2006,7 +2006,7 @@ private struct MissionCatalog: View {
     @Binding var marked: Set<String>
     @Binding var points: Int
 
-    private enum State {
+    private enum MissionStatus {
         case complete, pending, unavailable
         var title: String {
             switch self {
@@ -2029,10 +2029,17 @@ private struct MissionCatalog: View {
         let title: String
         let detail: String
         let points: Int
-        let state: State
+        let state: MissionStatus
     }
 
     @State private var board: Board = .daily
+
+    init(session: SessionModel, player: Player, marked: Binding<Set<String>>, points: Binding<Int>) {
+        _session = ObservedObject(wrappedValue: session)
+        self.player = player
+        _marked = marked
+        _points = points
+    }
 
     private enum Board: String, CaseIterable {
         case daily = "Diarios"
@@ -2144,7 +2151,7 @@ private struct MissionCatalog: View {
         limaCalendar.startOfDay(for: date)
     }
 
-    private func status(_ done: Bool?) -> State {
+    private func status(_ done: Bool?) -> MissionStatus {
         return done.map { $0 ? .complete : .pending } ?? .unavailable
     }
 
