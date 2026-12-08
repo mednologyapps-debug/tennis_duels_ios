@@ -24,6 +24,7 @@
         <string>UIInterfaceOrientationLandscapeLeft</string>
         <string>UIInterfaceOrientationLandscapeRight</string>
     </array>
+    <key>TennisDuelsReverbURL</key><string>$(TENNIS_DUELS_REVERB_URL)</string>
     <key>TennisDuelsAPIURL</key><string>$(TENNIS_DUELS_API_URL)</string>
 </dict>
 </plist>

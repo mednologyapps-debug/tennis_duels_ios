@@ -15,3 +15,7 @@ App nativa en Swift y SwiftUI con el diseño del frontend de Tennis Duels. Inclu
 3. Ejecuta el esquema `TennisDuels`. Para instalar en un iPhone, configura tu equipo de firma en Signing & Capabilities.
 
 La app usa los endpoints de acceso, jugadores, ranking y consulta de retos de la API de Tennis Duels. Al ingresar envía `device_name`. Las rutas privadas usan un token Sanctum como Bearer.
+
+## Energía y actualizaciones de retos
+
+La app usa la energía del servidor y consulta la fecha del encuentro en la zona horaria del catálogo. La actualización en primer plano funciona por consulta periódica. Para activar también los eventos de Reverb, configura `TENNIS_DUELS_REVERB_URL` con el WebSocket seguro del entorno y la clave pública de la aplicación. En `Local.xcconfig`, usa `wss:$(SLASH)$(SLASH)host/app/clave-publica?protocol=7`.

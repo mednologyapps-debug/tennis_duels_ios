@@ -4,6 +4,34 @@ struct PlayerProfile: Decodable {
     let id: Int?
     let email: String
     let player: Player?
+    let energy: EnergyBalance?
+}
+
+struct EnergyBalance: Decodable, Equatable {
+    let date: String
+    let max: Int
+    let available: Int
+    let pending: Int
+    let reserved: Int
+    let consumed: Int
+    let timezone: String
+    let resetsAt: String
+
+    static func day(for date: Date, timezone: TimeZone) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = timezone
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: date)
+    }
+}
+
+struct DuelEnergy: Decodable, Equatable {
+    let cost: Int
+    let date: String
+    let canAfford: Bool
+    let reason: String?
 }
 
 struct Choice: Decodable, Identifiable, Hashable {
@@ -80,7 +108,15 @@ struct DuelGame: Codable, Hashable {
 }
 
 struct DuelCatalog: Decodable {
-    struct Rules: Decodable { let minWagerCap: Int }
+    struct Rules: Decodable {
+        struct Energy: Decodable {
+            let dailyMax: Int
+            let timezone: String
+        }
+        let minWagerCap: Int
+        let minWager: Int?
+        let energy: Energy?
+    }
     let modalities: [DuelModality]
     let venues: [DuelVenue]
     let matchTypes: [DuelType]
@@ -108,6 +144,8 @@ struct DuelType: Decodable, Identifiable {
     let id: Int
     let name: String
     let affectsScore: Bool?
+    let code: String?
+    let energyCost: Int?
 }
 
 enum DuelAction: String {
@@ -134,6 +172,8 @@ struct Duel: Decodable, Identifiable {
     let matchType: DuelType?
     let actions: Actions?
     let scheduledAt: String?
+    let energyDate: String?
+    let energy: DuelEnergy?
     let completedAt: String?
     let updatedAt: String?
     let createdAt: String?
@@ -220,6 +260,11 @@ struct TennisAPI {
         try decode(PlayerProfile.self, await request("profile", token: token))
     }
 
+    func energy(token: String, date: String? = nil) async throws -> EnergyBalance {
+        let query = date.map { [URLQueryItem(name: "date", value: $0)] } ?? []
+        return try decode(EnergyBalance.self, await request("energy", token: token, query: query))
+    }
+
     func styles(token: String) async throws -> [Choice] {
         try decode(Styles.self, await request("playing-styles", token: token)).playingStyles
     }
@@ -277,6 +322,50 @@ struct TennisAPI {
         _ = try await request("duels", method: "POST", token: token, body: data)
     }
 
+    func watchDuelChanges(url: URL, userID: Int, token: String, onChange: () async -> Void) async throws {
+        let socket = URLSession.shared.webSocketTask(with: url)
+        let channel = "private-App.Models.User.\(userID)"
+        socket.resume()
+        defer { socket.cancel(with: .goingAway, reason: nil) }
+        try await withTaskCancellationHandler {
+            while !Task.isCancelled {
+                let message = try await socket.receive()
+                let payload: Data
+                switch message {
+                case .data(let data): payload = data
+                case .string(let value): payload = Data(value.utf8)
+                @unknown default: continue
+                }
+                guard let event = try JSONSerialization.jsonObject(with: payload) as? [String: Any] else { continue }
+                switch event["event"] as? String {
+                case "pusher:connection_established":
+                    let data = Data((event["data"] as? String ?? "").utf8)
+                    struct Connection: Decodable { let socket_id: String }
+                    let socketID = try JSONDecoder().decode(Connection.self, from: data).socket_id
+                    let body = try JSONSerialization.data(withJSONObject: ["socket_id": socketID, "channel_name": channel])
+                    struct Authorization: Decodable { let auth: String }
+                    let response = try await request("broadcasting/auth", method: "POST", token: token, body: body)
+                    let auth = try JSONDecoder().decode(Authorization.self, from: response).auth
+                    try await send("pusher:subscribe", data: ["channel": channel, "auth": auth], socket: socket)
+                case "pusher:ping":
+                    try await send("pusher:pong", data: [:], socket: socket)
+                case "duel.changed", "pusher_internal:subscription_succeeded":
+                    if event["channel"] as? String == channel { await onChange() }
+                case "pusher:error":
+                    throw APIError(detail: "No se pudo conectar al canal de retos.")
+                default: break
+                }
+            }
+        } onCancel: {
+            socket.cancel(with: .goingAway, reason: nil)
+        }
+    }
+
+    private func send(_ event: String, data: [String: String], socket: URLSessionWebSocketTask) async throws {
+        let payload = try JSONSerialization.data(withJSONObject: ["event": event, "data": data])
+        try await socket.send(.string(String(decoding: payload, as: UTF8.self)))
+    }
+
     private func decode<T: Decodable>(_ type: T.Type, _ data: Data) throws -> T {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
@@ -291,10 +380,14 @@ struct TennisAPI {
         _ path: String,
         method: String = "GET",
         token: String? = nil,
-        body: Data? = nil
+        body: Data? = nil,
+        query: [URLQueryItem] = []
     ) async throws -> Data {
         guard let baseURL else { throw APIError(detail: "Configura la URL de la API para continuar.") }
-        var request = URLRequest(url: baseURL.appendingPathComponent(path), timeoutInterval: 20)
+        var endpoint = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)
+        if !query.isEmpty { endpoint?.queryItems = query }
+        guard let url = endpoint?.url else { throw APIError(detail: "La dirección de la API no es válida.") }
+        var request = URLRequest(url: url, timeoutInterval: 20)
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
@@ -317,7 +410,9 @@ struct TennisAPI {
             throw APIError(detail: detail, status: status)
         case 403, 409, 422:
             let failure = try? JSONDecoder().decode(ServerFailure.self, from: data)
-            let detail = failure?.errors?.values.compactMap(\.first).first ?? failure?.message ?? "Revisa los datos ingresados."
+            let firstError = failure?.errors?.values.compactMap(\.first).first
+            let detail = failure?.errors?["energy"]?.first ?? failure?.errors?["wagered_score"]?.first ??
+                firstError ?? failure?.message ?? "Revisa los datos ingresados."
             throw APIError(detail: detail, status: status)
         case 429: throw APIError(detail: "Demasiados intentos. Prueba en un minuto.", status: status)
         default: throw APIError(detail: "El servidor no pudo completar la solicitud.", status: status)

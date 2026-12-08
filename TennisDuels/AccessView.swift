@@ -98,20 +98,46 @@ final class SessionModel: ObservableObject {
         return true
     }
 
+    func energy(for day: String) async throws -> EnergyBalance {
+        guard let token else { throw APIError(detail: "Tu sesión expiró.") }
+        return try await api.energy(token: token, date: day)
+    }
+
+    func observeDuelChanges() async {
+        guard let active = token, let userID = profile?.id,
+              let raw = Bundle.main.object(forInfoDictionaryKey: "TennisDuelsReverbURL") as? String,
+              let url = URL(string: raw), url.scheme == "wss", url.host != nil,
+              url.user == nil, url.password == nil else { return }
+        while token == active && !Task.isCancelled {
+            do {
+                try await api.watchDuelChanges(url: url, userID: userID, token: active) {
+                    await self.checkForDuelNotices()
+                }
+            } catch {
+                // Foreground polling continues while the connection is unavailable.
+            }
+            do { try await Task.sleep(nanoseconds: 10_000_000_000) }
+            catch { return }
+        }
+    }
+
     func checkForDuelNotices() async {
         guard let active = token, ranking != nil, !busy else { return }
         let reference = duels.map(DuelNotice.fingerprint)
+        let profileEnergy = profile?.energy
         do {
-            let updated = try await api.duels(token: active)
-            guard token == active, !busy, duels.map(DuelNotice.fingerprint) == reference,
-                  updated.map(DuelNotice.fingerprint) != reference else { return }
-            duels = updated
-            async let latestSummary = api.summary(token: active)
             async let latestProfile = api.profile(token: active)
-            let (newSummary, newProfile) = try await (latestSummary, latestProfile)
-            if token == active, !busy, duels.map(DuelNotice.fingerprint) == updated.map(DuelNotice.fingerprint) {
-                summary = newSummary
-                profile = newProfile
+            let updated = try await api.duels(token: active)
+            let account = try await latestProfile
+            guard !Task.isCancelled, token == active, !busy, profile?.energy == profileEnergy,
+                  duels.map(DuelNotice.fingerprint) == reference else { return }
+            duels = updated
+            profile = account
+            if updated.map(DuelNotice.fingerprint) != reference {
+                let updatedSummary = try await api.summary(token: active)
+                if !Task.isCancelled, token == active, !busy, duels.map(DuelNotice.fingerprint) == updated.map(DuelNotice.fingerprint) {
+                    summary = updatedSummary
+                }
             }
         } catch {
             // The foreground observer retries without interrupting the current screen.
@@ -665,7 +691,6 @@ private struct Dashboard: View {
     @State private var progressionPage: ProgressionPage?
     @State private var notices: [DuelNotice] = []
     @State private var fingerprints: [Int: String]?
-    @State private var demoEnergy = 5
     @State private var demoMarks: Set<String> = []
     @Environment(\.scenePhase) private var scenePhase
 
@@ -710,7 +735,7 @@ private struct Dashboard: View {
                                 backLink(progressionPage == .notices ? "Volver" : "Volver a Inicio") { self.progressionPage = nil }
                             }
                             switch progressionPage {
-                            case .energy: EnergyCheckout(energy: $demoEnergy)
+                            case .energy: EnergyDetails(session: session)
                             case .missions:
                                 MissionCatalog(session: session, player: player, marked: $demoMarks,
                                                goBack: { self.progressionPage = nil }, openDestination: openMission)
@@ -769,11 +794,14 @@ private struct Dashboard: View {
             }
         }
         .task(id: scenePhase) {
+            if scenePhase == .active { await session.observeDuelChanges() }
+        }
+        .task(id: scenePhase) {
             guard scenePhase == .active else { return }
             while !Task.isCancelled {
+                await session.checkForDuelNotices()
                 do { try await Task.sleep(nanoseconds: 25_000_000_000) }
                 catch { return }
-                await session.checkForDuelNotices()
             }
         }
         .alert(item: $decision) { item in
@@ -1036,8 +1064,8 @@ private struct Dashboard: View {
                         metric("PUNTOS RANK", String(player.score), "trophy", gold)
                         Rectangle().fill(purple.opacity(0.10)).frame(width: 1, height: 77)
                         Button { progressionPage = .energy } label: {
-                            metric("ENERGÍA", "Recargar", "bolt", blue)
-                        }.buttonStyle(.plain).accessibilityLabel("Recargar energía")
+                            metric("ENERGÍA", (session.profile?.energy).map { "\($0.available)/\($0.max)" } ?? "—", "bolt", blue)
+                        }.buttonStyle(.plain).accessibilityLabel("Ver energía")
                         Rectangle().fill(purple.opacity(0.10)).frame(width: 1, height: 77)
                         Button { missionRanked = nil; progressionPage = .missions } label: {
                             metric("RETOS DIARIOS", "Ver 7 retos", "calendarCheck", mint)
@@ -1466,7 +1494,7 @@ private struct DuelTile: View {
                     HStack {
                         Text(won ? "Ganaste" : "Perdiste").font(nunito(14, "Black"))
                         Spacer()
-                        Text(duel.ranked ? (won ? "+\(duel.pointsWon ?? 0) pts" : "−\(duel.pointsLost ?? 0) pts") : "Amistoso · sin puntos")
+                        Text(duel.ranked ? (won ? "+\(duel.pointsWon ?? 0) pts" : "−\(duel.pointsLost ?? 0) pts") : "Sin puntos")
                             .font(nunito(13, "Black"))
                     }.padding(14).foregroundStyle(won ? mint : rose).background((won ? mint : rose).opacity(0.08))
                 }
@@ -1528,6 +1556,9 @@ private struct DuelTile: View {
                 detail("trophy", "MODALIDAD", duel.modality?.name ?? "—")
             }
             detail("chart", "TIPO", duel.matchType?.name ?? "—")
+            if let cost = duel.matchType?.energyCost {
+                detail("bolt", "ENERGÍA", "\(cost)", subtitle: duel.energyDate)
+            }
             if duel.games?.isEmpty != false {
                 detail("mapPin", "LUGAR", duel.venue?.name ?? "—", subtitle: duel.venue?.location)
             }
@@ -1551,12 +1582,11 @@ private struct DuelTile: View {
             if actions.accept == true {
                 footerRow {
                     if actions.reject == true { secondary("Rechazar") { act(.reject) } }
-                    button("Aceptar reto") { act(.accept) }
+                    button("Aceptar reto", enabled: duel.energy?.canAfford != false) { act(.accept) }
                 }
-            } else if actions.cancel == true {
-                footerRow {
-                    note("Esperando respuesta del rival")
-                    secondary("Cancelar reto") { act(.cancel) }
+                if duel.energy?.canAfford == false {
+                    Text(duel.energy?.reason ?? "No tienes energía suficiente para ese día.")
+                        .font(nunito(12)).foregroundStyle(rose).padding(.horizontal, 12).padding(.bottom, 12)
                 }
             } else if actions.report == true {
                 footerRow {
@@ -1573,8 +1603,14 @@ private struct DuelTile: View {
                     note("Esperando confirmación del rival")
                     secondary("Editar", report)
                 }
-            } else if duel.statusLabel == "accepted" {
+            } else if actions.cancel != true && duel.statusLabel == "accepted" {
                 footerRow { note("Podrás registrar el resultado después de jugar.", icon: "calendarCheck") }
+            }
+            if actions.cancel == true {
+                footerRow {
+                    note(duel.statusLabel == "accepted" ? "Duelo programado" : "Esperando respuesta del rival")
+                    secondary(duel.statusLabel == "accepted" ? "Cancelar duelo" : "Cancelar reto") { act(.cancel) }
+                }
             }
         }
     }
@@ -1601,7 +1637,7 @@ private struct DuelTile: View {
         }.buttonStyle(.plain).disabled(busy)
     }
 
-    private func button(_ title: String, icon: String? = nil, _ action: @escaping () -> Void) -> some View {
+    private func button(_ title: String, icon: String? = nil, enabled: Bool = true, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 5) {
                 if let icon { Glyph(icon, 14, .white) }
@@ -1610,7 +1646,8 @@ private struct DuelTile: View {
             }
             .padding(.horizontal, 11).frame(minHeight: 40)
             .background(brandGradient, in: RoundedRectangle(cornerRadius: 11))
-        }.buttonStyle(.plain).disabled(busy)
+            .opacity(enabled ? 1 : 0.45)
+        }.buttonStyle(.plain).disabled(busy || !enabled)
     }
 }
 
@@ -1695,7 +1732,33 @@ private struct ChallengePanel: View {
     @State private var mode = 0
     @State private var type = 0
     @State private var venue = 0
-    @State private var wager = "50"
+    @State private var wager = ""
+    @State private var quote: EnergyBalance?
+    @State private var energyError: String?
+    @State private var checkingEnergy = false
+    @State private var retryEnergy = 0
+    @Environment(\.scenePhase) private var scenePhase
+
+    private var energyZone: TimeZone? {
+        (catalog?.rules.energy?.timezone ?? session.profile?.energy?.timezone).flatMap(TimeZone.init(identifier:))
+    }
+
+    private var selectedDay: String? {
+        energyZone.map { EnergyBalance.day(for: date, timezone: $0) }
+    }
+
+    private struct EnergyRequest: Equatable {
+        let day: String?
+        let phase: ScenePhase
+        let duels: [String]
+        let profileEnergy: EnergyBalance?
+        let retry: Int
+    }
+
+    private var energyRequest: EnergyRequest {
+        EnergyRequest(day: selectedDay, phase: scenePhase, duels: session.duels.map(DuelNotice.fingerprint),
+                      profileEnergy: session.profile?.energy, retry: retryEnergy)
+    }
     @State private var date = Date().addingTimeInterval(3600)
     @State private var failure: String?
     @State private var reload = 0
@@ -1710,7 +1773,7 @@ private struct ChallengePanel: View {
             matchup
             if let catalog {
                 let selectedType = catalog.matchTypes.first { $0.id == type }
-                let ranked = selectedType == nil || selectedType?.affectsScore == true
+                let ranked = selectedType?.affectsScore == true
                 let cap = max(catalog.rules.minWagerCap, min(player.score, rival.score))
                 let score = ranked ? Int(wager) : 0
                 if ranked, let score, score > 0 {
@@ -1725,12 +1788,12 @@ private struct ChallengePanel: View {
                     Card {
                         HStack(spacing: 9) {
                             Image(systemName: "hand.raised").foregroundStyle(purple).accessibilityHidden(true)
-                            Text("Partido amistoso: se registra el resultado sin mover puntos.")
+                            Text("El resultado se registra sin mover puntos.")
                                 .font(nunito(13)).foregroundStyle(slate)
                         }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                challengeForm(catalog, ranked: ranked, cap: cap, score: score)
+                challengeForm(catalog, selectedType: selectedType, ranked: ranked, cap: cap, score: score)
             } else if let failure {
                 Card {
                     VStack(alignment: .leading, spacing: 8) {
@@ -1748,14 +1811,30 @@ private struct ChallengePanel: View {
                 let options = try await session.challengeOptions(for: rival)
                 rivalId = options.rival.userId
                 if type == 0, let preferredRanked {
-                    type = options.catalog.matchTypes.first { $0.affectsScore == preferredRanked }?.id ?? 0
+                    type = options.catalog.matchTypes.first { $0.code == (preferredRanked ? "ranked" : "friendly") }?.id ?? 0
                 }
+                if wager.isEmpty, let minimum = options.catalog.rules.minWager { wager = String(minimum) }
                 catalog = options.catalog
             } catch is CancellationError {
                 return
             } catch {
                 failure = "No se pudo cargar la información del reto."
             }
+        }
+        .task(id: energyRequest) {
+            guard scenePhase == .active, let day = selectedDay else { return }
+            checkingEnergy = true
+            energyError = nil
+            quote = nil
+            do {
+                let value = try await session.energy(for: day)
+                guard !Task.isCancelled else { return }
+                quote = value
+            } catch {
+                guard !Task.isCancelled else { return }
+                energyError = (error as? APIError)?.detail ?? "No se pudo consultar la energía para ese día."
+            }
+            if !Task.isCancelled { checkingEnergy = false }
         }
     }
 
@@ -1797,8 +1876,13 @@ private struct ChallengePanel: View {
         }.frame(maxWidth: .infinity)
     }
 
-    private func challengeForm(_ catalog: DuelCatalog, ranked: Bool, cap: Int, score: Int?) -> some View {
-        Card {
+    private func challengeForm(_ catalog: DuelCatalog, selectedType: DuelType?, ranked: Bool,
+                               cap: Int, score: Int?) -> some View {
+        let minimum = catalog.rules.minWager
+        let validWager = !ranked || (minimum.map { (score ?? -1) >= $0 } == true && (score ?? -1) <= cap)
+        let available = !checkingEnergy && quote?.date == selectedDay ? quote?.available : nil
+        let affordable = selectedType?.energyCost.map { $0 <= (available ?? -1) } ?? false
+        return Card {
             VStack(alignment: .leading, spacing: 13) {
                 section("1", "TIPO DE PARTIDA")
                 ForEach(catalog.matchTypes) { option in
@@ -1809,7 +1893,13 @@ private struct ChallengePanel: View {
                                 if option.affectsScore == true { Glyph("chart", 18) }
                                 else { Image(systemName: "hand.raised").foregroundStyle(purple).accessibilityHidden(true) }
                             }.frame(width: 36, height: 36).background(purple.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
-                            Text(option.name).font(nunito(14, "Black")).foregroundStyle(ink)
+                            VStack(alignment: .leading) {
+                                Text(option.name).font(nunito(14, "Black")).foregroundStyle(ink)
+                                if let cost = option.energyCost {
+                                    Text(cost == 0 ? "Sin costo de energía" : "Costo de energía: \(cost)")
+                                        .font(nunito(11)).foregroundStyle(slate)
+                                }
+                            }
                             Spacer()
                             Image(systemName: selected ? "largecircle.fill.circle" : "circle")
                                 .foregroundStyle(selected ? purple : slate.opacity(0.40)).accessibilityHidden(true)
@@ -1829,6 +1919,7 @@ private struct ChallengePanel: View {
                 VStack(alignment: .leading, spacing: 6) {
                     fieldLabel("Fecha y hora", icon: "clock")
                     DatePicker("Fecha y hora", selection: $date, in: Date()...)
+                        .environment(\.timeZone, energyZone ?? .current)
                         .labelsHidden().frame(maxWidth: .infinity, alignment: .leading)
                         .padding(8).background(.white, in: RoundedRectangle(cornerRadius: 12))
                 }
@@ -1836,17 +1927,37 @@ private struct ChallengePanel: View {
                     FormField(label: "Apuesta (pts)", icon: "coins") {
                         TextField("0", text: $wager).keyboardType(.numberPad)
                     }
-                    Text("Máximo \(cap) pts. Quien pierde nunca baja de 0.")
-                        .font(nunito(11)).foregroundStyle(slate)
+                    if let minimum {
+                        Text("Apuesta de \(minimum) a \(cap) pts.").font(nunito(11)).foregroundStyle(slate)
+                    }
+                }
+                if let zone = energyZone {
+                    if let available, let quote {
+                        Text("Energía para \(quote.date): \(available)/\(quote.max) · \(zone.identifier)")
+                            .font(nunito(13, "Black")).foregroundStyle(blue)
+                        if let cost = selectedType?.energyCost, cost > available {
+                            Text("Energía insuficiente para ese día. Necesitas \(cost).")
+                                .font(nunito(12)).foregroundStyle(rose)
+                        }
+                    } else if let energyError {
+                        Text(energyError).font(nunito(12)).foregroundStyle(rose)
+                        Button("Reintentar consulta de energía") { retryEnergy += 1 }
+                    } else {
+                        ProgressView("Consultando energía…").tint(purple)
+                    }
+                } else {
+                    Text("El servidor aún no proporciona la configuración de energía.")
+                        .font(nunito(12)).foregroundStyle(rose)
                 }
                 if let error = session.error { Text(error).font(nunito(13)).foregroundStyle(rose) }
                 PrimaryButton(label: session.busy ? "Enviando…" : "Enviar reto",
                               enabled: !session.busy && mode > 0 && venue > 0 && type > 0 &&
-                              rivalId != nil && date > Date() && (0...cap).contains(score ?? -1)) {
+                              rivalId != nil && date > Date() && validWager && affordable) {
                     guard let rivalId, let score else { return }
                     Task {
                         if await session.challenge(rivalId: rivalId, mode: mode, venue: venue,
                                                    type: type, date: date, wager: score) { done(date) }
+                        else { retryEnergy += 1 }
                     }
                 }
             }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
@@ -1902,68 +2013,30 @@ private struct ChallengePanel: View {
 
 private enum ProgressionPage: Hashable { case energy, missions, notices }
 
-private struct EnergyCheckout: View {
-    private enum Step { case packs, review, complete }
-    @Binding var energy: Int
-    @State private var step: Step = .packs
-    @State private var amount = 3
+@MainActor
+private struct EnergyDetails: View {
+    @ObservedObject var session: SessionModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Recargar energía").font(nunito(24, "Black")).accessibilityAddTraits(.isHeader)
-            Text("Saldo de prueba: \(energy) / 10 · Sin cobros").font(nunito(13, "Black")).foregroundStyle(purple)
-
-            Card {
-                VStack(alignment: .leading, spacing: 13) {
-                    switch step {
-                    case .packs:
-                        Text("Elige una recarga").font(nunito(17, "Black"))
-                        ForEach([1, 3, 5], id: \.self) { pack in packOption(pack) }
-                        PrimaryButton(label: "Continuar", enabled: energy + amount <= 10) { step = .review }
-                    case .review:
-                        Text("Resumen de compra").font(nunito(17, "Black"))
-                        checkoutLine("Recarga", "+\(amount) energía")
-                        checkoutLine("Método de pago", "Pendiente de integración")
-                        checkoutLine("Total a cobrar en demo", "0")
-                        PrimaryButton(label: "Simular compra", enabled: energy + amount <= 10) {
-                            energy += amount
-                            step = .complete
-                        }
-                        Button("Cambiar recarga") { step = .packs }
-                            .font(nunito(14, "Black")).foregroundStyle(purple).frame(minHeight: 44)
-                    case .complete:
-                        Text("Simulación completada").font(nunito(20, "Black"))
-                        Text("Probaste una recarga de \(amount) unidades. Tu saldo de prueba ahora es \(energy).")
+            Text("Energía diaria").font(nunito(24, "Black")).accessibilityAddTraits(.isHeader)
+            if let energy = session.profile?.energy {
+                Card {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("\(energy.available)/\(energy.max) disponibles")
+                            .font(nunito(20, "Black")).foregroundStyle(blue)
+                        Text("Pendiente: \(energy.pending) · Reservada: \(energy.reserved) · Consumida: \(energy.consumed)")
                             .font(nunito(14)).foregroundStyle(slate)
-                        PrimaryButton(label: "Ver recargas") { step = .packs }
-                    }
-                }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                        Text("Se renueva a medianoche (\(energy.timezone)).")
+                            .font(nunito(13)).foregroundStyle(slate)
+                    }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else {
+                Text("No se pudo consultar la energía.").font(nunito(14)).foregroundStyle(slate)
             }
+            if let error = session.error { Text(error).font(nunito(13)).foregroundStyle(rose) }
+            Button("Actualizar energía") { Task { await session.refresh() } }.disabled(session.busy)
         }.frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func packOption(_ pack: Int) -> some View {
-        let selected = pack == amount
-        return Button { amount = pack } label: {
-            HStack(spacing: 11) {
-                Glyph("bolt", 19, blue)
-                Text("+\(pack) energía").font(nunito(15, "Black")).foregroundStyle(ink)
-                Spacer()
-                Image(systemName: selected ? "largecircle.fill.circle" : "circle")
-                    .foregroundStyle(selected ? purple : slate.opacity(0.45)).accessibilityHidden(true)
-            }
-            .padding(.horizontal, 13).frame(minHeight: 50)
-            .background(selected ? purple.opacity(0.08) : .white, in: RoundedRectangle(cornerRadius: 12))
-            .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(selected ? purple : slate.opacity(0.12)) }
-        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    private func checkoutLine(_ label: String, _ value: String) -> some View {
-        HStack(alignment: .top) {
-            Text(label).foregroundStyle(slate)
-            Spacer(minLength: 8)
-            Text(value).multilineTextAlignment(.trailing)
-        }.font(nunito(13, "Black"))
     }
 }
 
@@ -2181,7 +2254,7 @@ private struct MissionCatalog: View {
         }
         return [
             Mission(id: "D01", title: "Completa un duelo rankeado", detail: "Termina un duelo rankeado y confirma el resultado.", points: 15, state: status(today.contains(where: \.ranked))),
-            Mission(id: "D02", title: "Completa un duelo amistoso", detail: "Termina un amistoso y confirma el resultado.", points: 15, state: status(today.contains { $0.matchType?.affectsScore == false })),
+            Mission(id: "D02", title: "Completa un duelo amistoso", detail: "Termina un amistoso y confirma el resultado.", points: 15, state: status(today.contains { $0.matchType?.code == "friendly" })),
             Mission(id: "D04", title: "Entrena durante 20 minutos", detail: "Registra un entrenamiento de al menos 20 minutos.", points: 15, state: status(nil)),
             Mission(id: "D08", title: "Agrega un nuevo amigo", detail: "La primera solicitud de amistad entre ambas cuentas debe estar aceptada.", points: 5, state: status(nil)),
             Mission(id: "D09", title: "Completa un partido sin abandonar", detail: "Termina un partido confirmado y sin sanción.", points: 15, state: status(nil)),
