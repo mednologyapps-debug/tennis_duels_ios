@@ -173,6 +173,7 @@ struct Duel: Decodable, Identifiable {
     let actions: Actions?
     let scheduledAt: String?
     let energyDate: String?
+    let reportDeadlineAt: String?
     let energy: DuelEnergy?
     let completedAt: String?
     let updatedAt: String?
@@ -185,8 +186,8 @@ struct Duel: Decodable, Identifiable {
 
     var opponent: Player? { received ? challenger : challenged }
     var received: Bool { direction == "received" }
-    var done: Bool { ["completed", "rejected", "cancelled"].contains(statusLabel) }
-    var pending: Bool { actions?.accept == true || actions?.report == true || actions?.confirm == true }
+    var done: Bool { ["completed", "rejected", "cancelled", "expired"].contains(statusLabel) }
+    var pending: Bool { !done && (actions?.accept == true || actions?.report == true || actions?.confirm == true) }
     var ranked: Bool { matchType?.affectsScore == true }
 
     var statusText: String {
@@ -198,6 +199,7 @@ struct Duel: Decodable, Identifiable {
         case "completed": return "Finalizado"
         case "rejected": return "Rechazado"
         case "cancelled": return "Cancelado"
+        case "expired": return "Vencido"
         default: return "Reto"
         }
     }

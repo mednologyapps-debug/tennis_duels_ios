@@ -31,11 +31,11 @@ final class SessionModel: ObservableObject {
                 profile = try await api.profile(token: newToken)
                 token = newToken
             } catch {
-                try? await api.logout(token: newToken)
+                Task { try? await api.logout(token: newToken) }
                 throw error
             }
         }
-        await refresh()
+        await refresh(reuseProfile: true)
     }
 
     func complete(name: String, lastname: String, gender: String, phone: String, country: String, style: Int) async {
@@ -44,21 +44,22 @@ final class SessionModel: ObservableObject {
             try await api.completeProfile(token: token, name: name, lastname: lastname, gender: gender, phone: phone, country: country, style: style)
             profile = try await api.profile(token: token)
         }
-        await refresh()
+        await refresh(reuseProfile: true)
     }
 
-    func refresh() async {
+    func refresh(reuseProfile: Bool = false) async {
         guard let token, !busy else { return }
         await run {
             if profile?.player != nil {
-                duels = try await api.duels(token: token)
+                async let latestDuels = api.duels(token: token)
                 async let board = api.ranking(token: token)
                 async let stats = api.summary(token: token)
-                async let account = api.profile(token: token)
-                let (latestRanking, latestSummary, latestProfile) = try await (board, stats, account)
-                ranking = latestRanking
-                summary = latestSummary
-                profile = latestProfile
+                async let account = updatedProfile(token: token, reuse: reuseProfile)
+                ranking = try await board
+                duels = try await latestDuels
+                summary = try await stats
+                let refreshed = try await account
+                if let refreshed { profile = refreshed }
             } else {
                 styles = try await api.styles(token: token)
             }
@@ -101,6 +102,16 @@ final class SessionModel: ObservableObject {
     func energy(for day: String) async throws -> EnergyBalance {
         guard let token else { throw APIError(detail: "Tu sesión expiró.") }
         return try await api.energy(token: token, date: day)
+    }
+
+    private func updatedProfile(token: String, reuse: Bool) async throws -> PlayerProfile? {
+        if reuse { return nil }
+        return try await api.profile(token: token)
+    }
+
+    func refreshEnergy() async {
+        guard let token, profile?.player != nil else { return }
+        await run { profile = try await api.profile(token: token) }
     }
 
     func observeDuelChanges() async {
@@ -178,6 +189,15 @@ final class SessionModel: ObservableObject {
             self.error = "No pudimos conectar con Rivalia. Inténtalo de nuevo."
         }
     }
+}
+
+private func backLink(_ title: String, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+        Label(title, systemImage: "chevron.left")
+            .font(nunito(13, "Black")).foregroundStyle(purple)
+            .padding(.horizontal, 12).frame(minHeight: 44)
+            .background(.white.opacity(0.85), in: Capsule())
+    }.buttonStyle(.plain)
 }
 
 private let ink = Color(red: 30/255, green: 27/255, blue: 75/255)
@@ -556,10 +576,7 @@ private struct CompletePlayer: View {
     private func options(_ field: Selection) -> some View {
         let query = countrySearch.trimmingCharacters(in: .whitespacesAndNewlines)
         return VStack(alignment: .leading, spacing: 12) {
-            Button { selection = nil } label: {
-                Label("Volver al registro", systemImage: "chevron.left")
-                    .font(nunito(13, "Black")).foregroundStyle(purple).frame(minHeight: 44)
-            }.buttonStyle(.plain)
+            backLink("Volver al registro") { selection = nil }
             Text(field == .country ? "Selecciona tu país" : "Estilo de juego")
                 .font(nunito(24, "Black")).accessibilityAddTraits(.isHeader)
             if field == .country {
@@ -731,20 +748,22 @@ private struct Dashboard: View {
                 if let progressionPage {
                     ScrollView {
                         page {
-                            if progressionPage != .missions {
-                                backLink(progressionPage == .notices ? "Volver" : "Volver a Inicio") { self.progressionPage = nil }
-                            }
+                            backLink(progressionPage == .notices ? "Volver" : "Volver a Inicio") { self.progressionPage = nil }
                             switch progressionPage {
                             case .energy: EnergyDetails(session: session)
                             case .missions:
                                 MissionCatalog(session: session, player: player, marked: $demoMarks,
-                                               goBack: { self.progressionPage = nil }, openDestination: openMission)
+                                               openDestination: openMission)
                             case .notices:
                                 NotificationInbox(notices: notices, simulate: addDemoNotice, open: openNotice) {
                                     for index in notices.indices { notices[index].read = true }
                                 }
                             }
                         }
+                    }
+                    .refreshable {
+                        if progressionPage == .energy { await session.refreshEnergy() }
+                        else { await session.refresh() }
                     }
                     .id(progressionPage)
                 } else if let duel = reporting {
@@ -882,15 +901,6 @@ private struct Dashboard: View {
             .frame(maxWidth: .infinity)
     }
 
-    private func backLink(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: "chevron.left")
-                .font(nunito(13, "Black")).foregroundStyle(purple)
-                .padding(.horizontal, 12).frame(minHeight: 44)
-                .background(.white.opacity(0.85), in: Capsule())
-        }.buttonStyle(.plain)
-    }
-
     private func challengeSent(_ selected: Player, date: Date) -> some View {
         Card {
             VStack(spacing: 14) {
@@ -906,10 +916,10 @@ private struct Dashboard: View {
                     showTab(.duels)
                     duelTab = .active
                 }
-                Button("Volver al perfil") {
+                backLink("Volver al perfil") {
                     sentDate = nil
                     challengeMode = false
-                }.font(nunito(14, "Black")).frame(minHeight: 44).foregroundStyle(purple)
+                }
             }.padding(22).frame(maxWidth: .infinity)
         }
     }
@@ -1399,7 +1409,33 @@ private struct CountryFlag: View {
                 .clipShape(RoundedRectangle(cornerRadius: 2))
                 .overlay { RoundedRectangle(cornerRadius: 2).strokeBorder(.black.opacity(0.09), lineWidth: 1) }
             } else {
-                Text(player.flag).font(.system(size: width)).lineLimit(1)
+                if player.countryIsoCode?.uppercased() == "BR" {
+                    Canvas { context, size in
+                        context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Color(red: 0, green: 0.58, blue: 0.23)))
+                        var diamond = Path()
+                        diamond.move(to: CGPoint(x: size.width * 0.10, y: size.height * 0.50))
+                        diamond.addLine(to: CGPoint(x: size.width * 0.50, y: size.height * 0.10))
+                        diamond.addLine(to: CGPoint(x: size.width * 0.90, y: size.height * 0.50))
+                        diamond.addLine(to: CGPoint(x: size.width * 0.50, y: size.height * 0.90))
+                        diamond.closeSubpath()
+                        context.fill(diamond, with: .color(Color(red: 1, green: 0.87, blue: 0)))
+                        let dot = size.height * 0.46
+                        let circle = Path(ellipseIn: CGRect(x: (size.width - dot) / 2, y: (size.height - dot) / 2,
+                                                           width: dot, height: dot))
+                        context.fill(circle, with: .color(Color(red: 0.09, green: 0.19, blue: 0.51)))
+                        var stripe = Path()
+                        stripe.move(to: CGPoint(x: size.width * 0.36, y: size.height * 0.44))
+                        stripe.addQuadCurve(to: CGPoint(x: size.width * 0.64, y: size.height * 0.57),
+                                            control: CGPoint(x: size.width * 0.53, y: size.height * 0.44))
+                        var globe = context
+                        globe.clip(to: circle)
+                        globe.stroke(stripe, with: .color(.white), lineWidth: max(1, size.height * 0.06))
+                    }
+                    .frame(width: width, height: width * 0.67)
+                    .clipShape(RoundedRectangle(cornerRadius: 2))
+                } else if let code = player.countryIsoCode?.uppercased(), Locale.Region.isoRegions.contains(where: { $0.identifier == code }) {
+                    Text(code).font(nunito(max(8, width * 0.55), "Black")).foregroundStyle(slate).lineLimit(1)
+                }
             }
         }
         .accessibilityHidden(true)
@@ -1498,6 +1534,12 @@ private struct DuelTile: View {
                             .font(nunito(13, "Black"))
                     }.padding(14).foregroundStyle(won ? mint : rose).background((won ? mint : rose).opacity(0.08))
                 }
+                if duel.statusLabel == "expired" {
+                    Text(duel.ranked ? "No se registró un resultado. Ambos perdieron los puntos apostados." :
+                        "No se registró un resultado. El duelo no cuenta como jugado.")
+                        .font(nunito(13)).foregroundStyle(rose)
+                        .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                }
                 if let games = duel.games, !games.isEmpty {
                     VStack(spacing: 5) {
                         Text("MARCADOR").font(nunito(10, "Black")).foregroundStyle(slate)
@@ -1551,6 +1593,9 @@ private struct DuelTile: View {
     private var details: some View {
         VStack(alignment: .leading, spacing: 12) {
             detail("clock", "FECHA Y HORA", duelDate(duel.scheduledAt))
+            if duel.statusLabel == "accepted", let deadline = duel.reportDeadlineAt {
+                detail("clock", "PLAZO PARA REGISTRAR", duelDate(deadline))
+            }
             HStack(alignment: .top, spacing: 10) {
                 detail("coins", "APUESTA", duel.ranked ? "\(duel.wageredScore ?? 0) pts" : "Sin puntos")
                 detail("trophy", "MODALIDAD", duel.modality?.name ?? "—")
@@ -1578,7 +1623,7 @@ private struct DuelTile: View {
     }
 
     @ViewBuilder private var footer: some View {
-        if let actions = duel.actions {
+        if !duel.done, let actions = duel.actions {
             if actions.accept == true {
                 footerRow {
                     if actions.reject == true { secondary("Rechazar") { act(.reject) } }
@@ -2035,7 +2080,17 @@ private struct EnergyDetails: View {
                 Text("No se pudo consultar la energía.").font(nunito(14)).foregroundStyle(slate)
             }
             if let error = session.error { Text(error).font(nunito(13)).foregroundStyle(rose) }
-            Button("Actualizar energía") { Task { await session.refresh() } }.disabled(session.busy)
+            Button {
+                Task { await session.refreshEnergy() }
+            } label: {
+                Label("Actualizar energía", systemImage: "arrow.clockwise")
+                    .font(nunito(13, "Black"))
+                    .foregroundStyle(purple)
+                    .padding(.horizontal, 14).frame(minHeight: 44)
+                    .background(purple.opacity(0.09), in: Capsule())
+            }.buttonStyle(.plain).disabled(session.busy)
+            Text("Consulta tu saldo actual. La energía se repone automáticamente.")
+                .font(nunito(12)).foregroundStyle(slate)
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -2049,7 +2104,6 @@ private struct MissionCatalog: View {
     @ObservedObject var session: SessionModel
     let player: Player
     @Binding var marked: Set<String>
-    let goBack: () -> Void
     let openDestination: (MissionDestination) -> Void
 
     private enum MissionStatus {
@@ -2092,12 +2146,11 @@ private struct MissionCatalog: View {
         var id: String { key }
     }
 
-    init(session: SessionModel, player: Player, marked: Binding<Set<String>>, goBack: @escaping () -> Void,
+    init(session: SessionModel, player: Player, marked: Binding<Set<String>>,
          openDestination: @escaping (MissionDestination) -> Void) {
         _session = ObservedObject(wrappedValue: session)
         self.player = player
         _marked = marked
-        self.goBack = goBack
         self.openDestination = openDestination
     }
 
@@ -2116,22 +2169,10 @@ private struct MissionCatalog: View {
             let points = claims.filter { $0.key.hasPrefix("\(player.id)|") }.values.reduce(0, +)
 
             VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 7) {
-                    Button(action: goBack) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 19, weight: .semibold))
-                            .foregroundStyle(purple)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Volver a Inicio")
-
-                    Text(daily ? "Retos diarios" : "Hitos")
-                        .font(nunito(26, "Black", relativeTo: .title2))
-                        .foregroundStyle(ink)
-                        .accessibilityAddTraits(.isHeader)
-                }
+                Text(daily ? "Retos diarios" : "Hitos")
+                    .font(nunito(26, "Black", relativeTo: .title2))
+                    .foregroundStyle(ink)
+                    .accessibilityAddTraits(.isHeader)
 
                 HStack(spacing: 4) {
                     ForEach(Board.allCases, id: \.self) { item in
@@ -2160,26 +2201,14 @@ private struct MissionCatalog: View {
                 if let error = session.error {
                     Text(error).font(nunito(13)).foregroundStyle(rose)
                 }
-                Button {
-                    Task { await session.refresh() }
-                } label: {
-                    Label("Actualizar progreso", systemImage: "arrow.clockwise")
-                        .font(nunito(14, "Black")).foregroundStyle(purple)
-                        .frame(minHeight: 44)
-                }
-                .buttonStyle(.plain).disabled(session.busy)
+
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .fullScreenCover(item: $detail) { item in
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    Button { detail = nil } label: {
-                        Label("Volver", systemImage: "chevron.left")
-                            .font(nunito(14, "Black")).foregroundStyle(purple)
-                            .frame(minHeight: 44)
-                    }
-                    .buttonStyle(.plain)
+                    backLink("Volver") { detail = nil }
                     Text(item.mission.title)
                         .font(nunito(24, "Black")).foregroundStyle(ink)
                         .accessibilityAddTraits(.isHeader)
