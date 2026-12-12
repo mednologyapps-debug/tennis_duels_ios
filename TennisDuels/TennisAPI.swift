@@ -3,13 +3,15 @@ import Foundation
 struct PlayerProfile: Decodable {
     let id: Int?
     let email: String
-    let player: Player?
-    let energy: EnergyBalance?
+    var player: Player?
+    var energy: EnergyBalance?
 }
 
 struct EnergyBalance: Decodable, Equatable {
     let date: String
     let max: Int
+    let bonus: Int?
+    var capacityLabel: String { (bonus ?? 0) > 0 ? "\(max - (bonus ?? 0)) +\(bonus ?? 0)" : String(max) }
     let available: Int
     let pending: Int
     let reserved: Int
@@ -55,8 +57,10 @@ struct Player: Decodable, Identifiable {
     let gender: String?
     let countryIsoCode: String?
     let playerCode: String?
-    let score: Int
-    let level: Level?
+    var score: Int
+    var level: Level?
+    var friendship: Friendship?
+    var friendsCount: Int?
     let playingStyle: Choice?
     let ranking: Int?
     let isCurrentPlayer: Bool?
@@ -76,6 +80,85 @@ struct Player: Decodable, Identifiable {
         guard let countryIsoCode else { return "—" }
         return Locale(identifier: "es").localizedString(forRegionCode: countryIsoCode) ?? countryIsoCode
     }
+}
+
+private struct PublicPlayerResponse: Decodable {
+    let player: Player
+    private enum CodingKeys: String, CodingKey { case player, friendship, friendsCount }
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        var result = try container.decodeIfPresent(Player.self, forKey: .player) ?? Player(from: decoder)
+        result.friendship = try container.decodeIfPresent(Friendship.self, forKey: .friendship) ?? result.friendship
+        result.friendsCount = try container.decodeIfPresent(Int.self, forKey: .friendsCount) ?? result.friendsCount
+        player = result
+    }
+}
+struct Friendship: Decodable, Equatable {
+    let status: String
+    let friendshipId: Int?
+}
+struct MissionData: Decodable, Identifiable {
+    struct Icon: Decodable { let key: String; let svg: String }
+    let id: Int
+    let code: String
+    let frequency: String
+    let rule: String
+    let icon: Icon
+    let title: String
+    let description: String
+    let progress: Int
+    let target: Int
+    let rewardPoints: Int
+    let rewardEnergy: Int
+    let status: String
+    let periodEnd: String?
+}
+struct Missions: Decodable {
+    struct Resets: Decodable { let dailyAt: String; let weeklyAt: String }
+    var daily: [MissionData]
+    var weekly: [MissionData]
+    var milestones: [MissionData]
+    var claimableCount: Int
+    let resets: Resets
+    var all: [MissionData] { daily + weekly + milestones }
+    mutating func apply(_ mission: MissionData) {
+        daily = daily.map { $0.id == mission.id ? mission : $0 }
+        weekly = weekly.map { $0.id == mission.id ? mission : $0 }
+        milestones = milestones.map { $0.id == mission.id ? mission : $0 }
+        claimableCount = all.filter { $0.status == "claimable" }.count
+    }
+}
+struct MissionClaim: Decodable {
+    struct RewardPlayer: Decodable { let score: Int; let level: Player.Level? }
+    let mission: MissionData
+    let player: RewardPlayer
+    let energy: EnergyBalance
+}
+struct FriendEntry: Decodable, Identifiable {
+    let friendshipId: Int
+    let player: Player
+    var id: Int { friendshipId }
+}
+struct FriendRequest: Decodable, Identifiable {
+    let id: Int
+    let player: Player
+}
+struct BlockEntry: Decodable { let player: Player }
+struct FriendsSummary: Decodable { let pendingReceived: Int; let friendsCount: Int }
+struct FriendsData {
+    let friends: [FriendEntry]
+    let received: [FriendRequest]
+    let sent: [FriendRequest]
+    let blocks: [BlockEntry]
+    let summary: FriendsSummary
+}
+enum FriendshipAction: Equatable {
+    case add, accept, reject, cancel, remove, block, unblock
+}
+struct CommunityNotice: Identifiable, Equatable {
+    let id = UUID()
+    let text: String
+    let mission: Bool
 }
 
 struct Ranking: Decodable {
@@ -307,8 +390,61 @@ struct TennisAPI {
     }
 
     func rival(uuid: String, token: String) async throws -> Player {
-        struct Response: Decodable { let player: Player }
-        return try decode(Response.self, await request("players/\(uuid)", token: token)).player
+        try decode(PublicPlayerResponse.self, await request("players/\(uuid)", token: token)).player
+    }
+
+    func missions(token: String) async throws -> Missions {
+        try decode(Missions.self, await request("missions", token: token))
+    }
+
+    func claimMission(id: Int, token: String) async throws -> MissionClaim {
+        try decode(MissionClaim.self, await request("missions/\(id)/claim", method: "POST", token: token))
+    }
+
+    func friendsSummary(token: String) async throws -> FriendsSummary {
+        try decode(FriendsSummary.self, await request("friends/summary", token: token))
+    }
+
+    func friends(token: String) async throws -> FriendsData {
+        struct Friends: Decodable { let friends: [FriendEntry] }
+        struct Requests: Decodable { let requests: [FriendRequest] }
+        struct Blocks: Decodable { let blocks: [BlockEntry] }
+        async let entries = request("friends", token: token)
+        async let received = request("friends/requests", token: token, query: [URLQueryItem(name: "type", value: "received")])
+        async let sent = request("friends/requests", token: token, query: [URLQueryItem(name: "type", value: "sent")])
+        async let blocked = request("blocks", token: token)
+        async let counts = friendsSummary(token: token)
+        return try await FriendsData(friends: decode(Friends.self, entries).friends,
+                                     received: decode(Requests.self, received).requests,
+                                     sent: decode(Requests.self, sent).requests,
+                                     blocks: decode(Blocks.self, blocked).blocks, summary: counts)
+    }
+
+    func searchPlayers(query: String, token: String) async throws -> [Player] {
+        struct Response: Decodable { let players: [PublicPlayerResponse]?; let results: [PublicPlayerResponse]?; let data: [PublicPlayerResponse]? }
+        let payload = try await request("players/search", token: token, query: [URLQueryItem(name: "q", value: query)])
+        if let direct = try? decode([PublicPlayerResponse].self, payload) { return direct.map(\.player) }
+        let result = try decode(Response.self, payload)
+        guard let players = result.players ?? result.results ?? result.data else {
+            throw APIError(detail: "La búsqueda devolvió una respuesta inválida.")
+        }
+        return players.map(\.player)
+    }
+
+    func friendship(_ action: FriendshipAction, userId: Int?, requestId: Int?, token: String) async throws {
+        switch action {
+        case .add, .block:
+            guard let userId else { throw APIError(detail: "Jugador no disponible.") }
+            let data = try JSONSerialization.data(withJSONObject: ["user_id": userId])
+            _ = try await request(action == .add ? "friends/requests" : "blocks", method: "POST", token: token, body: data)
+        case .accept, .reject, .cancel:
+            guard let requestId else { throw APIError(detail: "Solicitud no disponible.") }
+            let suffix = action == .accept ? "accept" : action == .reject ? "reject" : "cancel"
+            _ = try await request("friends/requests/\(requestId)/\(suffix)", method: "PATCH", token: token)
+        case .remove, .unblock:
+            guard let userId else { throw APIError(detail: "Jugador no disponible.") }
+            _ = try await request("\(action == .remove ? "friends" : "blocks")/\(userId)", method: "DELETE", token: token)
+        }
     }
 
     func catalog(token: String) async throws -> DuelCatalog {
@@ -324,7 +460,7 @@ struct TennisAPI {
         _ = try await request("duels", method: "POST", token: token, body: data)
     }
 
-    func watchDuelChanges(url: URL, userID: Int, token: String, onChange: () async -> Void) async throws {
+    func watchDuelChanges(url: URL, userID: Int, token: String, onChange: (String, String?) async -> Void) async throws {
         let socket = URLSession.shared.webSocketTask(with: url)
         let channel = "private-App.Models.User.\(userID)"
         socket.resume()
@@ -349,10 +485,23 @@ struct TennisAPI {
                     let response = try await request("broadcasting/auth", method: "POST", token: token, body: body)
                     let auth = try JSONDecoder().decode(Authorization.self, from: response).auth
                     try await send("pusher:subscribe", data: ["channel": channel, "auth": auth], socket: socket)
+                    try await send("pusher:subscribe", data: ["channel": "ranking"], socket: socket)
                 case "pusher:ping":
                     try await send("pusher:pong", data: [:], socket: socket)
-                case "duel.changed", "pusher_internal:subscription_succeeded":
-                    if event["channel"] as? String == channel { await onChange() }
+                case "duel.changed", "mission.completed", "friendship.changed", "pusher_internal:subscription_succeeded":
+                    if event["channel"] as? String == channel {
+                        let raw = event["data"] as? String ?? ""
+                        let details = (event["data"] as? [String: Any]) ?? ((try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any])
+                        let name = event["event"] as? String ?? ""
+                        await onChange(name, details?[name == "mission.completed" ? "title" : "type"] as? String)
+                    }
+                case "ranking.changed":
+                    if event["channel"] as? String == "ranking" {
+                        let raw = event["data"] as? String ?? ""
+                        let details = (event["data"] as? [String: Any]) ?? ((try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any])
+                        let includesMe = (details?["user_ids"] as? [Int])?.contains(userID) == true
+                        await onChange("ranking.changed", includesMe ? "self" : nil)
+                    }
                 case "pusher:error":
                     throw APIError(detail: "No se pudo conectar al canal de retos.")
                 default: break

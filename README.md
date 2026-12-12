@@ -16,6 +16,8 @@ App nativa en Swift y SwiftUI con el diseño del frontend de Tennis Duels. Inclu
 
 La app usa los endpoints de acceso, jugadores, ranking y consulta de retos de la API de Tennis Duels. Al ingresar envía `device_name`. Las rutas privadas usan un token Sanctum como Bearer.
 
-## Energía y actualizaciones de retos
+## Misiones, amigos, energía y actualizaciones en vivo
 
 La app usa la energía del servidor y consulta la fecha del encuentro en la zona horaria del catálogo. La actualización en primer plano funciona por consulta periódica. Para activar también los eventos de Reverb, configura `TENNIS_DUELS_REVERB_URL` con el WebSocket seguro del entorno y la clave pública de la aplicación. En `Local.xcconfig`, usa `wss:$(SLASH)$(SLASH)host/app/clave-publica?protocol=7`.
+
+Las misiones diarias, semanales e hitos se asignan y validan en el servidor. Los canjes actualizan el puntaje, nivel y bono de energía con la respuesta del backend. Amigos permite buscar jugadores, gestionar solicitudes y bloquear o desbloquear cuentas. Las apps recargan estos módulos al volver a primer plano y al recibir los eventos de Reverb, incluido el canal público de ranking.

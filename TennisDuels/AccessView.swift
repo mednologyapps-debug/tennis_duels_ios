@@ -2,6 +2,7 @@ import Combine
 import CoreText
 import SwiftUI
 import UIKit
+import WebKit
 import UserNotifications
 
 @MainActor
@@ -13,6 +14,14 @@ final class SessionModel: ObservableObject {
     @Published private(set) var ranking: Ranking?
     @Published private(set) var summary: DuelSummary?
     @Published private(set) var duels: [Duel] = []
+    @Published private(set) var missions: Missions?
+    @Published private(set) var friends: FriendsData?
+    @Published private(set) var missionError: String?
+    @Published private(set) var friendsError: String?
+    @Published private(set) var communityRevision = 0
+    @Published private(set) var communityNotice: CommunityNotice?
+    private var revision = 0
+    private var communityLoading = false
 
     private let api = TennisAPI(baseURL: Bundle.main.object(forInfoDictionaryKey: "TennisDuelsAPIURL") as? String ?? "")
     private var token: String?
@@ -60,6 +69,7 @@ final class SessionModel: ObservableObject {
                 summary = try await stats
                 let refreshed = try await account
                 if let refreshed { profile = refreshed }
+                await loadCommunity(token: token)
             } else {
                 styles = try await api.styles(token: token)
             }
@@ -111,7 +121,121 @@ final class SessionModel: ObservableObject {
 
     func refreshEnergy() async {
         guard let token, profile?.player != nil else { return }
-        await run { profile = try await api.profile(token: token) }
+        await run { profile?.energy = try await api.energy(token: token) }
+    }
+
+    private func message(_ error: Error) -> String {
+        (error as? APIError)?.detail ?? "No pudimos conectar con Rivalia. Inténtalo de nuevo."
+    }
+
+    private func loadCommunity(token active: String, notify: Bool = true) async {
+        let generation = revision
+        async let missionResult = api.missions(token: active)
+        async let friendResult = api.friends(token: active)
+        async let balance = api.energy(token: active)
+        do {
+            let updated = try await missionResult
+            if token == active && revision == generation && !Task.isCancelled {
+                if notify, let previous = missions {
+                    let claimable = Set(previous.all.filter { $0.status == "claimable" }.map(\.id))
+                    if let new = updated.all.first(where: { $0.status == "claimable" && !claimable.contains($0.id) }) {
+                        communityNotice = CommunityNotice(text: "¡Misión completada! \(new.title)", mission: true)
+                    }
+                }
+                missions = updated
+                missionError = nil
+            }
+        } catch {
+            if token == active && revision == generation && !Task.isCancelled { missionError = message(error) }
+        }
+        do {
+            let updated = try await friendResult
+            if token == active && revision == generation && !Task.isCancelled {
+                if notify, let old = friends, communityNotice == nil {
+                    let previousRequests = Set(old.received.map(\.id))
+                    let previousFriends = Set(old.friends.map(\.id))
+                    if updated.received.contains(where: { !previousRequests.contains($0.id) }) {
+                        communityNotice = CommunityNotice(text: "Tienes una nueva solicitud de amistad.", mission: false)
+                    } else if updated.friends.contains(where: { !previousFriends.contains($0.id) }) {
+                        communityNotice = CommunityNotice(text: "¡Tienes un nuevo amigo!", mission: false)
+                    }
+                }
+                friends = updated
+                friendsError = nil
+                communityRevision += 1
+            }
+        } catch {
+            if token == active && revision == generation && !Task.isCancelled { friendsError = message(error) }
+        }
+        if let energy = try? await balance, token == active, revision == generation && !Task.isCancelled {
+            profile?.energy = energy
+        }
+    }
+
+    func claim(_ mission: MissionData) async {
+        guard let active = token, !busy, mission.status == "claimable" else { return }
+        await run {
+            do {
+                let response = try await api.claimMission(id: mission.id, token: active)
+                missions?.apply(response.mission)
+                profile?.player?.score = response.player.score
+                profile?.player?.level = response.player.level
+                profile?.energy = response.energy
+                communityNotice = nil
+            } catch {
+                await loadCommunity(token: active)
+                throw error
+            }
+            if let board = try? await api.ranking(token: active) { ranking = board }
+            await loadCommunity(token: active)
+        }
+    }
+
+    func findPlayers(_ query: String) async throws -> [Player] {
+        guard let token else { throw APIError(detail: "Tu sesión expiró.") }
+        return try await api.searchPlayers(query: query, token: token)
+    }
+
+    func friendProfile(_ player: Player) async throws -> Player {
+        guard let token, let uuid = player.uuid else { throw APIError(detail: "Jugador no disponible.") }
+        return try await api.rival(uuid: uuid, token: token)
+    }
+
+    func changeFriendship(_ action: FriendshipAction, player: Player, id: Int? = nil) async -> Bool {
+        guard let active = token, !busy else { return false }
+        var succeeded = false
+        await run {
+            do {
+                try await api.friendship(action, userId: player.userId, requestId: id ?? player.friendship?.friendshipId, token: active)
+                succeeded = true
+                communityRevision += 1
+            } catch {
+                communityRevision += 1
+                await loadCommunity(token: active)
+                throw error
+            }
+            await loadCommunity(token: active)
+        }
+        return succeeded
+    }
+
+    func dismissCommunityNotice() { communityNotice = nil }
+
+    private func communityEvent(_ event: String, type: String?) async {
+        if event == "ranking.changed" {
+            guard let active = token, !busy else { return }
+            let generation = revision
+            if let board = try? await api.ranking(token: active), token == active, generation == revision { ranking = board }
+            if type == "self", let account = try? await api.profile(token: active), token == active, generation == revision { profile = account }
+            return
+        }
+        if event == "mission.completed", let title = type {
+            communityNotice = CommunityNotice(text: "¡Misión completada! \(title)", mission: true)
+        }
+        if event == "friendship.changed", type == "requested" || type == "accepted" {
+            communityNotice = CommunityNotice(text: type == "requested" ? "Tienes una nueva solicitud de amistad." : "¡Una solicitud de amistad fue aceptada!", mission: false)
+        }
+        await checkForDuelNotices()
     }
 
     func observeDuelChanges() async {
@@ -121,8 +245,8 @@ final class SessionModel: ObservableObject {
               url.user == nil, url.password == nil else { return }
         while token == active && !Task.isCancelled {
             do {
-                try await api.watchDuelChanges(url: url, userID: userID, token: active) {
-                    await self.checkForDuelNotices()
+                try await api.watchDuelChanges(url: url, userID: userID, token: active) { event, type in
+                    await self.communityEvent(event, type: type)
                 }
             } catch {
                 // Foreground polling continues while the connection is unavailable.
@@ -133,25 +257,26 @@ final class SessionModel: ObservableObject {
     }
 
     func checkForDuelNotices() async {
-        guard let active = token, ranking != nil, !busy else { return }
+        guard let active = token, profile?.player != nil, !busy, !communityLoading else { return }
+        communityLoading = true
+        defer { communityLoading = false }
+        let generation = revision
         let reference = duels.map(DuelNotice.fingerprint)
-        let profileEnergy = profile?.energy
-        do {
-            async let latestProfile = api.profile(token: active)
-            let updated = try await api.duels(token: active)
-            let account = try await latestProfile
-            guard !Task.isCancelled, token == active, !busy, profile?.energy == profileEnergy,
-                  duels.map(DuelNotice.fingerprint) == reference else { return }
+        async let latestProfile = api.profile(token: active)
+        async let latestDuels = api.duels(token: active)
+        async let latestRanking = api.ranking(token: active)
+        if let updated = try? await latestDuels, let account = try? await latestProfile,
+           token == active, generation == revision, !Task.isCancelled {
             duels = updated
             profile = account
-            if updated.map(DuelNotice.fingerprint) != reference {
-                let updatedSummary = try await api.summary(token: active)
-                if !Task.isCancelled, token == active, !busy, duels.map(DuelNotice.fingerprint) == updated.map(DuelNotice.fingerprint) {
-                    summary = updatedSummary
-                }
+            if updated.map(DuelNotice.fingerprint) != reference,
+               let stats = try? await api.summary(token: active), token == active, generation == revision, !Task.isCancelled {
+                summary = stats
             }
-        } catch {
-            // The foreground observer retries without interrupting the current screen.
+        }
+        if let board = try? await latestRanking, token == active, generation == revision, !Task.isCancelled { ranking = board }
+        if token == active, generation == revision, !busy, !Task.isCancelled {
+            await loadCommunity(token: active, notify: true)
         }
     }
 
@@ -171,11 +296,17 @@ final class SessionModel: ObservableObject {
         summary = nil
         styles = []
         duels = []
+        missions = nil
+        friends = nil
+        missionError = nil
+        friendsError = nil
+        communityNotice = nil
     }
 
     private func run(_ action: () async throws -> Void) async {
         guard !busy else { return }
         busy = true
+        revision += 1
         error = nil
         defer { busy = false }
         do {
@@ -708,7 +839,7 @@ private struct Dashboard: View {
     @State private var progressionPage: ProgressionPage?
     @State private var notices: [DuelNotice] = []
     @State private var fingerprints: [Int: String]?
-    @State private var demoMarks: Set<String> = []
+    @State private var returningToFriends = false
     @Environment(\.scenePhase) private var scenePhase
 
     private var noticeSnapshot: [String] {
@@ -720,6 +851,20 @@ private struct Dashboard: View {
     var body: some View {
         VStack(spacing: 0) {
             header
+            if let notice = session.communityNotice {
+                HStack(spacing: 8) {
+                    Text(notice.text).font(nunito(12, "Black")).foregroundStyle(ink)
+                    Spacer()
+                    Button(notice.mission ? "Reclamar" : "Ver") {
+                        showTab(.home)
+                        progressionPage = notice.mission ? .missions : .friends
+                        session.dismissCommunityNotice()
+                    }.font(nunito(12, "Black")).foregroundStyle(purple)
+                    Button { session.dismissCommunityNotice() } label: {
+                        Image(systemName: "xmark").foregroundStyle(slate).frame(width: 32, height: 32)
+                    }.accessibilityLabel("Cerrar aviso")
+                }.padding(12).background(glass)
+            }
             ZStack {
                 ScrollView {
                     page {
@@ -752,8 +897,13 @@ private struct Dashboard: View {
                             switch progressionPage {
                             case .energy: EnergyDetails(session: session)
                             case .missions:
-                                MissionCatalog(session: session, player: player, marked: $demoMarks,
-                                               openDestination: openMission)
+                                MissionCatalog(session: session, openActivity: openMissionActivity)
+                            case .friends:
+                                FriendsCatalog(session: session) { player in
+                                    returningToFriends = true
+                                    rival = player
+                                    progressionPage = nil
+                                }
                             case .notices:
                                 NotificationInbox(notices: notices, simulate: addDemoNotice, open: openNotice) {
                                     for index in notices.indices { notices[index].read = true }
@@ -787,11 +937,14 @@ private struct Dashboard: View {
                                     sentDate = date
                                 }
                             } else {
-                                backLink(tab == .duels ? "Volver a Retos" : "Volver a Rivales") { rival = nil }
+                                backLink(returningToFriends ? "Volver a Amigos" : tab == .duels ? "Volver a Retos" : "Volver a Rivales") {
+                                    rival = nil
+                                    if returningToFriends { progressionPage = .friends; returningToFriends = false }
+                                }
                                 hero(selected, rank: selected.ranking)
                                 playerDetails(selected)
                                 if selected.id != player.id {
-                                    PrimaryButton(label: "Retar 1 vs 1") { challengeMode = true }
+                                    RivalSocialPanel(session: session, selected: selected) { challengeMode = true }
                                 }
                             }
                         }
@@ -866,26 +1019,25 @@ private struct Dashboard: View {
         duelTab = duel.pending ? .pending : duel.done ? .history : .active
     }
 
-    private func openMission(_ destination: MissionDestination) {
-        switch destination {
-        case .ranked:
-            showTab(.ranking)
-            missionRanked = true
-        case .friendly:
-            showTab(.ranking)
-            missionRanked = false
-        case .rivals:
-            showTab(.ranking)
-        case .activeDuels:
+    private func openMissionActivity(_ mission: MissionData) {
+        if mission.code == "D08" || mission.rule.hasPrefix("friend") {
+            showTab(.home)
+            progressionPage = .friends
+        } else if mission.code == "H02" || mission.code == "H01" {
+            showTab(.home)
+        } else if mission.code == "D09" {
             showTab(.duels)
             duelTab = .active
-        case .profile:
-            showTab(.home)
+        } else {
+            showTab(.ranking)
+            if mission.code == "D01" || mission.code == "D10" { missionRanked = true }
+            if mission.code == "D02" { missionRanked = false }
         }
     }
 
     private func showTab(_ route: DashboardTab) {
         missionRanked = nil
+        returningToFriends = false
         rival = nil
         reporting = nil
         challengeMode = false
@@ -1074,17 +1226,39 @@ private struct Dashboard: View {
                         metric("PUNTOS RANK", String(player.score), "trophy", gold)
                         Rectangle().fill(purple.opacity(0.10)).frame(width: 1, height: 77)
                         Button { progressionPage = .energy } label: {
-                            metric("ENERGÍA", (session.profile?.energy).map { "\($0.available)/\($0.max)" } ?? "—", "bolt", blue)
+                            metric("ENERGÍA", (session.profile?.energy).map { "\($0.available)/\($0.max)" + (($0.bonus ?? 0) > 0 ? " (+\($0.bonus ?? 0))" : "") } ?? "—", "bolt", blue)
                         }.buttonStyle(.plain).accessibilityLabel("Ver energía")
                         Rectangle().fill(purple.opacity(0.10)).frame(width: 1, height: 77)
                         Button { missionRanked = nil; progressionPage = .missions } label: {
-                            metric("RETOS DIARIOS", "Ver 7 retos", "calendarCheck", mint)
-                        }.buttonStyle(.plain).accessibilityLabel("Ver los siete retos diarios")
+                            metric("MISIONES", "Ver misiones", "calendarCheck", mint)
+                                .overlay(alignment: .topTrailing) {
+                                    if let count = session.missions?.claimableCount, count > 0 {
+                                        Text(String(count)).font(nunito(10, "Black")).foregroundStyle(.white)
+                                            .padding(5).background(rose, in: Circle())
+                                    }
+                                }
+                        }.buttonStyle(.plain).accessibilityLabel("Ver misiones")
                     }
                     .padding(12)
                 }
                 .padding(.horizontal, 8)
             }
+            Button {
+                progressionPage = .friends
+            } label: {
+                Card {
+                    HStack(spacing: 10) {
+                        Glyph("users", 24, purple)
+                        Text("Amigos").font(nunito(16, "Black")).foregroundStyle(ink)
+                        Spacer()
+                        if let count = session.friends?.summary.pendingReceived, count > 0 {
+                            Text(String(count)).font(nunito(12, "Black")).foregroundStyle(.white)
+                                .padding(7).background(rose, in: Circle())
+                        }
+                        Image(systemName: "chevron.right").foregroundStyle(purple)
+                    }.padding(14)
+                }
+            }.buttonStyle(.plain)
             activity
         }
     }
@@ -1978,7 +2152,7 @@ private struct ChallengePanel: View {
                 }
                 if let zone = energyZone {
                     if let available, let quote {
-                        Text("Energía para \(quote.date): \(available)/\(quote.max) · \(zone.identifier)")
+                        Text("Energía para \(quote.date): \(available)/\(quote.max)" + ((quote.bonus ?? 0) > 0 ? " (+\(quote.bonus ?? 0))" : "") + " · \(zone.identifier)")
                             .font(nunito(13, "Black")).foregroundStyle(blue)
                         if let cost = selectedType?.energyCost, cost > available {
                             Text("Energía insuficiente para ese día. Necesitas \(cost).")
@@ -2056,7 +2230,7 @@ private struct ChallengePanel: View {
     }
 }
 
-private enum ProgressionPage: Hashable { case energy, missions, notices }
+private enum ProgressionPage: Hashable { case energy, missions, notices, friends }
 
 @MainActor
 private struct EnergyDetails: View {
@@ -2070,9 +2244,12 @@ private struct EnergyDetails: View {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("\(energy.available)/\(energy.max) disponibles")
                             .font(nunito(20, "Black")).foregroundStyle(blue)
+                        if (energy.bonus ?? 0) > 0 {
+                            Text("Capacidad: \(energy.capacityLabel) · bono de misiones").font(nunito(13, "Black")).foregroundStyle(mint)
+                        }
                         Text("Pendiente: \(energy.pending) · Reservada: \(energy.reserved) · Consumida: \(energy.consumed)")
                             .font(nunito(14)).foregroundStyle(slate)
-                        Text("Se renueva a medianoche (\(energy.timezone)).")
+                        Text("Se renueva a medianoche (Lima). El bono vence hoy.")
                             .font(nunito(13)).foregroundStyle(slate)
                     }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -2095,414 +2272,323 @@ private struct EnergyDetails: View {
     }
 }
 
-private enum MissionDestination {
-    case ranked, friendly, rivals, activeDuels, profile
-}
-
 @MainActor
 private struct MissionCatalog: View {
     @ObservedObject var session: SessionModel
-    let player: Player
-    @Binding var marked: Set<String>
-    let openDestination: (MissionDestination) -> Void
-
-    private enum MissionStatus {
-        case complete, pending, unavailable
-        var title: String {
-            switch self {
-            case .complete: return "Completado"
-            case .pending: return "Pendiente"
-            case .unavailable: return "Validación pendiente"
-            }
-        }
-    }
-
-    private struct Mission: Identifiable {
-        let id: String
-        let title: String
-        let detail: String
-        let points: Int
-        let state: MissionStatus
-
-        var cardTitle: String {
-            switch id {
-            case "H03": return "Primer duelo"
-            case "H01": return "Verifica tu celular"
-            case "H02": return "Estilo de juego"
-            default: return title
-            }
-        }
-    }
-
-    @Environment(\.dynamicTypeSize) private var typeSize
-    @State private var board: Board = .daily
-    @State private var detail: MissionDetail?
-    @AppStorage("tennisduels.demo.claims") private var claimData = Data()
-    @ScaledMetric(relativeTo: .body) private var titleHeight: CGFloat = 36
-
-    private struct MissionDetail: Identifiable {
-        let mission: Mission
-        let key: String
-        var id: String { key }
-    }
-
-    init(session: SessionModel, player: Player, marked: Binding<Set<String>>,
-         openDestination: @escaping (MissionDestination) -> Void) {
-        _session = ObservedObject(wrappedValue: session)
-        self.player = player
-        _marked = marked
-        self.openDestination = openDestination
-    }
-
-    private enum Board: String, CaseIterable {
-        case daily = "Diarios"
-        case milestones = "Hitos"
-    }
+    let openActivity: (MissionData) -> Void
+    @State private var board = 0
+    private let labels = ["Diarias", "Semanales", "Hitos"]
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 60)) { context in
-            let daily = board == .daily
-            let missions = daily ? dailyMissions(now: context.date) : milestones
-            let period = daily ? String(describing: limaDay(context.date)) : "único"
-            let complete = missions.filter { $0.state == .complete }.count
-            let tested = missions.filter { marked.contains(period + "-" + $0.id) }.count
-            let points = claims.filter { $0.key.hasPrefix("\(player.id)|") }.values.reduce(0, +)
-
-            VStack(alignment: .leading, spacing: 14) {
-                Text(daily ? "Retos diarios" : "Hitos")
-                    .font(nunito(26, "Black", relativeTo: .title2))
-                    .foregroundStyle(ink)
-                    .accessibilityAddTraits(.isHeader)
-
-                HStack(spacing: 4) {
-                    ForEach(Board.allCases, id: \.self) { item in
-                        Button { board = item } label: {
-                            Text(item.rawValue)
-                                .font(nunito(14, "Black"))
-                                .foregroundStyle(board == item ? purple : slate)
-                                .frame(maxWidth: .infinity, minHeight: 44)
-                                .background(board == item ? .white : .clear, in: RoundedRectangle(cornerRadius: 12))
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(board == item ? .isSelected : [])
-                    }
-                }
-                .padding(4)
-                .background(glass.opacity(0.65), in: RoundedRectangle(cornerRadius: 16))
-
-                progress(total: missions.count, complete: complete, tested: tested, points: points, daily: daily)
-                let column = GridItem(typeSize.isAccessibilitySize ? .flexible() : .adaptive(minimum: 150),
-                                      spacing: 12, alignment: .top)
-                LazyVGrid(columns: [column], spacing: 12) {
-                    ForEach(missions) { mission in missionCard(mission, period: period) }
-                }
-
-                if let error = session.error {
-                    Text(error).font(nunito(13)).foregroundStyle(rose)
-                }
-
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .fullScreenCover(item: $detail) { item in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    backLink("Volver") { detail = nil }
-                    Text(item.mission.title)
-                        .font(nunito(24, "Black")).foregroundStyle(ink)
-                        .accessibilityAddTraits(.isHeader)
-                    Text(item.mission.detail).font(nunito(15, "Regular")).foregroundStyle(slate)
-                    Text("Esta función aún no está disponible en la app.").font(nunito(13)).foregroundStyle(slate)
-                    if item.mission.state != .complete && !marked.contains(item.key) && claims["\(player.id)|" + item.key] == nil {
-                        PrimaryButton(label: "Simular finalización") {
-                            marked.insert(item.key)
-                            detail = nil
-                        }
-                    }
-                }
-                .padding(20)
-                .frame(maxWidth: 500)
-                .frame(maxWidth: .infinity, alignment: .center)
-            }
-            .background { Backdrop() }
-        }
-    }
-
-    private func progress(total: Int, complete: Int, tested: Int, points: Int, daily: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline, spacing: 7) {
-                Text("\(complete) de \(total)").font(nunito(18, "Black")).foregroundStyle(purple)
-                Text("completados").font(nunito(14)).foregroundStyle(ink)
-            }
-            .accessibilityElement(children: .combine)
-
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Misiones").font(nunito(26, "Black")).accessibilityAddTraits(.isHeader)
             HStack(spacing: 4) {
-                ForEach(0..<total, id: \.self) { index in
-                    Capsule().fill(index < complete ? purple : lilac).frame(height: 6)
+                ForEach(labels.indices, id: .self) { index in
+                    Button { board = index } label: {
+                        Text(labels[index]).font(nunito(13, "Black"))
+                            .foregroundStyle(board == index ? purple : slate)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(board == index ? .white : .clear, in: RoundedRectangle(cornerRadius: 12))
+                    }.buttonStyle(.plain)
                 }
-            }
-            .accessibilityHidden(true)
-
-            Text(daily ? "Se renuevan a medianoche (Lima)" : "Se completan una sola vez")
-                .font(nunito(12, "Regular")).foregroundStyle(slate)
-            if tested > 0 || points > 0 {
-                Text("Prueba: \(tested) de \(total) simulados · \(points) pts canjeados")
-                    .font(nunito(12, "Bold")).foregroundStyle(slate)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var limaCalendar: Calendar {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "America/Lima") ?? TimeZone(secondsFromGMT: -18_000) ?? .current
-        return calendar
-    }
-
-    private func limaDay(_ date: Date) -> Date {
-        limaCalendar.startOfDay(for: date)
-    }
-
-    private func status(_ done: Bool?) -> MissionStatus {
-        return done.map { $0 ? .complete : .pending } ?? .unavailable
-    }
-
-    private func dailyMissions(now: Date) -> [Mission] {
-        let lima = limaCalendar
-        let today = session.duels.filter { duel in
-            guard duel.statusLabel == "completed", let raw = duel.completedAt, let date = completionDate(raw) else {
-                return false
-            }
-            return lima.isDate(date, inSameDayAs: now)
-        }
-        let uniqueRivals = Set(today.compactMap { $0.opponent?.id }).count
-        let userId = session.profile?.id
-        let rankedWin = today.contains { duel in
-            userId != nil && duel.ranked && duel.winnerId == userId
-        }
-        return [
-            Mission(id: "D01", title: "Completa un duelo rankeado", detail: "Termina un duelo rankeado y confirma el resultado.", points: 15, state: status(today.contains(where: \.ranked))),
-            Mission(id: "D02", title: "Completa un duelo amistoso", detail: "Termina un amistoso y confirma el resultado.", points: 15, state: status(today.contains { $0.matchType?.code == "friendly" })),
-            Mission(id: "D04", title: "Entrena durante 20 minutos", detail: "Registra un entrenamiento de al menos 20 minutos.", points: 15, state: status(nil)),
-            Mission(id: "D08", title: "Agrega un nuevo amigo", detail: "La primera solicitud de amistad entre ambas cuentas debe estar aceptada.", points: 5, state: status(nil)),
-            Mission(id: "D09", title: "Completa un partido sin abandonar", detail: "Termina un partido confirmado y sin sanción.", points: 15, state: status(nil)),
-            Mission(id: "D10", title: "Gana un duelo rankeado", detail: "Tu victoria debe quedar confirmada.", points: 15, state: status(rankedWin)),
-            Mission(id: "D11", title: "Juega contra 2 rivales diferentes", detail: "\(min(2, uniqueRivals))/2 rivales en duelos confirmados.", points: 15, state: status(uniqueRivals >= 2))
-        ]
-    }
-
-    private var milestones: [Mission] {
-        let played = (session.summary?.stats.completed ?? 0) > 0 || session.duels.contains { $0.statusLabel == "completed" }
-        return [
-            Mission(id: "H03", title: "Completa tu primer duelo", detail: "Confirma el resultado de tu primer partido.", points: 15, state: status(played)),
-            Mission(id: "H01", title: "Verifica tu número de celular", detail: "Confirma tu número con un código de verificación.", points: 15, state: status(nil)),
-            Mission(id: "H02", title: "Elige tu estilo de juego", detail: "Guarda un estilo válido en tu perfil.", points: 25, state: status(player.playingStyle != nil))
-        ]
-    }
-
-    private func completionDate(_ raw: String) -> Date? {
-        let parser = ISO8601DateFormatter()
-        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return parser.date(from: raw) ?? ISO8601DateFormatter().date(from: raw)
-    }
-
-    private var claims: [String: Int] {
-        (try? JSONDecoder().decode([String: Int].self, from: claimData)) ?? [:]
-    }
-
-    private func destination(for mission: Mission) -> MissionDestination? {
-        switch mission.id {
-        case "D01", "D10": return .ranked
-        case "D02": return .friendly
-        case "D09": return .activeDuels
-        case "D11", "H03": return .rivals
-        case "H02": return player.playingStyle != nil ? .profile : nil
-        default: return nil
-        }
-    }
-
-    private func missionCard(_ mission: Mission, period: String) -> some View {
-        let key = period + "-" + mission.id
-        let claimKey = "\(player.id)|" + key
-        let claimed = claims[claimKey] != nil
-        let unlocked = claimed || mission.state == .complete || marked.contains(key)
-        let canClaim = unlocked && !claimed
-
-        return VStack(spacing: 8) {
-            Button {
-                if let destination = destination(for: mission) {
-                    openDestination(destination)
-                } else {
-                    detail = MissionDetail(mission: mission, key: key)
-                }
-            } label: {
-                VStack(spacing: 6) {
-                    Group {
-                        if mission.id.hasPrefix("H") {
-                            MilestoneIllustration(id: mission.id)
-                        } else {
-                            MissionArtwork(id: mission.id)
-                        }
+            }.padding(4).background(glass, in: RoundedRectangle(cornerRadius: 16))
+            if let missions = session.missions {
+                let current = board == 0 ? missions.daily : board == 1 ? missions.weekly : missions.milestones
+                let end = board == 0 ? missions.resets.dailyAt : missions.resets.weeklyAt
+                TimelineView(.periodic(from: .now, by: 60)) { context in
+                    Card {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("\(current.filter { ["claimable", "claimed"].contains($0.status) }.count) de \(current.count) completadas")
+                                .font(nunito(17, "Black")).foregroundStyle(purple)
+                            Text(board == 2 ? "Hitos de una sola vez" : countdown(end, now: context.date))
+                                .font(nunito(12)).foregroundStyle(slate)
+                        }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
                     }
-                        .grayscale(unlocked ? 0 : 1)
-                        .opacity(unlocked ? 1 : 0.68)
-                        .padding(.top, 14)
-
-                    Text(mission.cardTitle)
-                        .font(nunito(14, "Black"))
-                        .foregroundStyle(ink)
-                        .multilineTextAlignment(.center)
-                        .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
-                        .frame(maxWidth: .infinity, minHeight: titleHeight)
                 }
-                .overlay(alignment: .topTrailing) {
-                    Text("\(mission.points)")
-                        .font(nunito(14, "Black"))
-                        .foregroundStyle(unlocked ? purple : slate)
-                        .frame(width: 34, height: 34)
-                        .background(unlocked ? lilac : Color(white: 0.92), in: Circle())
-                        .accessibilityHidden(true)
+                if current.isEmpty { Text("No hay misiones disponibles en este periodo.").font(nunito(14)).foregroundStyle(slate) }
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 12, alignment: .top)], spacing: 12) {
+                    ForEach(current) { mission in missionCard(mission) }
                 }
-                .contentShape(Rectangle())
+            } else if session.missionError == nil {
+                ProgressView().tint(purple).frame(maxWidth: .infinity)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(mission.title)
-            .accessibilityValue("\(unlocked ? "Completado" : mission.state.title), \(mission.points) puntos")
-            .accessibilityHint(destination(for: mission) == nil ? "Ver detalle" : "Ir a la actividad")
-
-            Button {
-                var latest = claims
-                guard unlocked, latest[claimKey] == nil else { return }
-                latest[claimKey] = mission.points
-                if let encoded = try? JSONEncoder().encode(latest) { claimData = encoded }
-            } label: {
-                Text(claimed ? "Canjeados" : "Canjear puntos")
-                    .font(nunito(13, "Black"))
-                    .foregroundStyle(canClaim ? .white : slate)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .background(canClaim ? purple : Color(white: 0.91), in: RoundedRectangle(cornerRadius: 12))
+            if let failure = session.missionError ?? session.error {
+                Text(failure).font(nunito(13)).foregroundStyle(rose)
+                Button("Reintentar") { Task { await session.refresh() } }.foregroundStyle(purple)
             }
-            .buttonStyle(.plain)
-            .disabled(!canClaim)
         }
-        .padding(9)
-        .background(.white, in: RoundedRectangle(cornerRadius: 20))
-        .overlay {
-            RoundedRectangle(cornerRadius: 20).strokeBorder(lilac, lineWidth: 1).allowsHitTesting(false)
+        .onAppear {
+            if let data = session.missions, !data.daily.contains(where: { $0.status == "claimable" }) {
+                if data.weekly.contains(where: { $0.status == "claimable" }) { board = 1 }
+                else if data.milestones.contains(where: { $0.status == "claimable" }) { board = 2 }
+            }
+        }
+    }
+
+    private func countdown(_ value: String, now: Date) -> String {
+        let format = ISO8601DateFormatter()
+        format.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard let end = format.date(from: value) ?? ISO8601DateFormatter().date(from: value) else { return "Horario de Lima" }
+        let minutes = max(0, Int(end.timeIntervalSince(now)) / 60)
+        return minutes > 0 ? "Se renuevan en \(minutes / 60) h \(minutes % 60) min" : "Renovación del periodo"
+    }
+
+    private func missionCard(_ mission: MissionData) -> some View {
+        let complete = mission.status == "claimable" || mission.status == "claimed"
+        let claimable = mission.status == "claimable"
+        let ratio = mission.target > 0 ? min(1, max(0, Double(mission.progress) / Double(mission.target))) : 0
+        let label = mission.status == "claimed" ? "✓ Reclamado" : mission.status == "expired" ? "Vencido" : "Reclamar"
+        return Card(radius: 20) {
+            VStack(alignment: .leading, spacing: 9) {
+                VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 4) {
+                    Text("+\(mission.rewardPoints) pts").font(nunito(11, "Black")).foregroundStyle(purple)
+                        .padding(6).background(purple.opacity(0.08), in: Capsule())
+                    if mission.rewardEnergy > 0 {
+                        Text("⚡ +\(mission.rewardEnergy)").font(nunito(11, "Black")).foregroundStyle(blue)
+                            .padding(6).background(blue.opacity(0.08), in: Capsule())
+                    }
+                }
+                Group {
+                    if mission.icon.svg.isEmpty { Image(systemName: "star").font(.system(size: 42)).foregroundStyle(complete ? mint : slate) }
+                    else { MissionSVG(svg: mission.icon.svg, color: complete ? "#10B981" : "#64748B").frame(width: 62, height: 62) }
+                }.frame(maxWidth: .infinity).frame(height: 76).accessibilityHidden(true)
+                Text(mission.title).font(nunito(15, "Black")).fixedSize(horizontal: false, vertical: true)
+                Text(mission.description).font(nunito(12)).foregroundStyle(slate).fixedSize(horizontal: false, vertical: true)
+                ProgressView(value: ratio).tint(complete ? mint : purple)
+                Text("\(mission.progress)/\(mission.target)").font(nunito(11, "Black")).foregroundStyle(slate)
+                }.contentShape(Rectangle()).onTapGesture {
+                    if mission.status == "in_progress", mission.code != "H01" { openActivity(mission) }
+                }
+                if mission.status == "in_progress", mission.code != "H01" {
+                    Button("Ir a la actividad") { openActivity(mission) }
+                        .font(nunito(12, "Black")).foregroundStyle(purple)
+                }
+                Button { Task { await session.claim(mission) } } label: {
+                    Text(label).font(nunito(13, "Black")).frame(maxWidth: .infinity, minHeight: 44)
+                        .foregroundStyle(claimable ? .white : slate)
+                        .background(claimable ? mint : slate.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+                }.buttonStyle(.plain).disabled(!claimable || session.busy)
+            }.padding(13).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }
 
-private struct MilestoneIllustration: View {
-    let id: String
-
-    var body: some View {
-        Canvas { context, size in
-            let scale = min(size.width, size.height) / 120
-            var drawing = context
-            drawing.translateBy(x: (size.width - 120 * scale) / 2, y: (size.height - 120 * scale) / 2)
-            drawing.scaleBy(x: scale, y: scale)
-
-            func color(_ rgb: Int) -> Color {
-                Color(red: Double(rgb >> 16 & 255) / 255, green: Double(rgb >> 8 & 255) / 255, blue: Double(rgb & 255) / 255)
-            }
-            func ellipse(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, _ rgb: Int) {
-                drawing.fill(Path(ellipseIn: CGRect(x: x, y: y, width: w, height: h)), with: .color(color(rgb)))
-            }
-            func rounded(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, _ r: CGFloat, _ rgb: Int) {
-                drawing.fill(Path(roundedRect: CGRect(x: x, y: y, width: w, height: h), cornerRadius: r),
-                             with: .color(color(rgb)))
-            }
-            func path(_ points: [(CGFloat, CGFloat)], closed: Bool) -> Path {
-                Path { path in
-                    path.addLines(points.map { CGPoint(x: $0.0, y: $0.1) })
-                    if closed { path.closeSubpath() }
-                }
-            }
-            func polygon(_ rgb: Int, _ points: [(CGFloat, CGFloat)]) {
-                drawing.fill(path(points, closed: true), with: .color(color(rgb)))
-            }
-            func stroke(_ rgb: Int, _ width: CGFloat, _ points: [(CGFloat, CGFloat)]) {
-                drawing.stroke(path(points, closed: false), with: .color(color(rgb)), lineWidth: width)
-            }
-
-            switch id {
-            case "H03":
-                polygon(0x492194, [(19, 10), (48, 10), (72, 49), (47, 59)])
-                polygon(0x712ADE, [(69, 10), (101, 10), (74, 59), (49, 59)])
-                polygon(0x9E61F0, [(77, 10), (90, 10), (65, 53), (58, 48)])
-                polygon(0x8851D9, [(25, 10), (35, 10), (59, 51), (51, 55)])
-                rounded(45, 51, 30, 10, 4, 0x9C6216)
-                stroke(0xD18B29, 2, [(29, 99), (20, 88), (15, 74), (16, 64)])
-                stroke(0xD18B29, 2, [(91, 99), (100, 88), (105, 74), (104, 64)])
-                ellipse(12, 62, 7, 12, 0xE9A836)
-                ellipse(10, 73, 7, 12, 0xE9A836)
-                ellipse(15, 84, 7, 12, 0xE9A836)
-                ellipse(21, 91, 7, 12, 0xE9A836)
-                ellipse(101, 62, 7, 12, 0xE9A836)
-                ellipse(103, 73, 7, 12, 0xE9A836)
-                ellipse(98, 84, 7, 12, 0xE9A836)
-                ellipse(92, 91, 7, 12, 0xE9A836)
-                ellipse(30, 54, 60, 57, 0xB5791F)
-                ellipse(31, 54, 58, 53, 0xFFC147)
-                ellipse(37, 59, 46, 44, 0xFFE890)
-                ellipse(41, 63, 38, 36, 0xF6B635)
-                polygon(0xA86C18, [(54, 78), (59, 83), (51, 93), (46, 93), (46, 88)])
-                ellipse(52, 68, 18, 17, 0xB9791D)
-                ellipse(68, 85, 8, 8, 0xAB6B19)
-            case "H01":
-                rounded(38, 14, 47, 89, 11, 0x393455)
-                rounded(42, 18, 39, 81, 8, 0xE0D8F4)
-                polygon(0xEBE7F9, [(42, 30), (80, 18), (80, 39), (42, 63)])
-                rounded(53, 23, 17, 4, 2, 0x423B65)
-                polygon(0xFFFFFF, [(75, 52), (96, 59), (95, 75), (90, 86), (76, 94), (62, 86), (56, 75), (56, 59)])
-                polygon(0x8B4AFA, [(75, 56), (92, 62), (91, 74), (87, 83), (76, 90), (65, 83), (60, 74), (60, 62)])
-                ellipse(72, 65, 8, 8, 0xFFFFFF)
-                rounded(74, 69, 4, 10, 1, 0xFFFFFF)
-            case "H02":
-                ellipse(58, 45, 51, 51, 0xAD83F1)
-                ellipse(64, 51, 39, 39, 0xEEE4FE)
-                ellipse(70, 57, 27, 27, 0xB993F3)
-                ellipse(76, 63, 15, 15, 0xF5EFFF)
-                ellipse(80, 67, 7, 7, 0x8552CF)
-                polygon(0x492393, [(34, 63), (41, 69), (25, 88), (18, 88), (16, 83)])
-                ellipse(23, 21, 52, 51, 0x5928AD)
-                ellipse(24, 21, 49, 47, 0x8F45F0)
-                ellipse(29, 24, 39, 37, 0xA46AF4)
-                ellipse(35, 29, 27, 24, 0x9A57F2)
-                ellipse(63, 88, 15, 15, 0xC1ACE8)
-                ellipse(62, 87, 14, 13, 0xF8F3FE)
-            default: break
-            }
+private struct MissionSVG: UIViewRepresentable {
+    let svg: String
+    let color: String
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var html = ""
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            decisionHandler(navigationAction.request.url?.absoluteString == "about:blank" ? .allow : .cancel)
         }
-        .frame(height: 124)
-        .accessibilityHidden(true)
+    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        let view = WKWebView(frame: .zero, configuration: config)
+        view.navigationDelegate = context.coordinator
+        view.isOpaque = false
+        view.backgroundColor = .clear
+        view.scrollView.backgroundColor = .clear
+        view.scrollView.isScrollEnabled = false
+        view.isUserInteractionEnabled = false
+        return view
+    }
+    func updateUIView(_ view: WKWebView, context: Context) {
+        let html = """
+        <html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+        <style>html,body{margin:0;background:transparent;color:\(color);width:100%;height:100%}svg{display:block;width:100%;height:100%;color:\(color)}</style></head><body>\(svg)</body></html>
+        """
+        if context.coordinator.html != html {
+            context.coordinator.html = html
+            view.loadHTMLString(html, baseURL: nil)
+        }
     }
 }
 
-private struct MissionArtwork: View {
-    let id: String
+@MainActor
+private struct FriendsCatalog: View {
+    @ObservedObject var session: SessionModel
+    let open: (Player) -> Void
+    @State private var section = 0
+    @State private var query = ""
+    @State private var results: [Player] = []
+    @State private var searching = false
+    @State private var failure: String?
+    private let labels = ["Amigos", "Recibidas", "Enviadas", "Buscar", "Bloqueados"]
 
-    private var icon: (name: String, color: Color) {
-        switch id {
-        case "D01": return ("paddle", purple)
-        case "D02": return ("users", Color(red: 0.05, green: 0.47, blue: 0.38))
-        case "D04": return ("clock", Color(red: 0.68, green: 0.31, blue: 0.20))
-        case "D08": return ("user", Color(red: 0.05, green: 0.47, blue: 0.38))
-        case "D09": return ("calendarCheck", purple)
-        case "D10": return ("trophy", Color(red: 0.68, green: 0.31, blue: 0.20))
-        case "D11": return ("swords", purple)
-        default: return ("medal", purple)
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Amigos").font(nunito(26, "Black")).accessibilityAddTraits(.isHeader)
+            if let summary = session.friends?.summary {
+                Text("\(summary.friendsCount) amigos · \(summary.pendingReceived) solicitudes pendientes")
+                    .font(nunito(13)).foregroundStyle(slate)
+            }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 94), spacing: 6)], spacing: 6) {
+                ForEach(labels.indices, id: .self) { index in
+                    Button { section = index } label: {
+                        Text(labels[index]).font(nunito(12, "Black"))
+                            .foregroundStyle(section == index ? .white : purple)
+                            .frame(maxWidth: .infinity, minHeight: 42)
+                            .background(section == index ? purple : glass, in: RoundedRectangle(cornerRadius: 12))
+                    }.buttonStyle(.plain)
+                }
+            }
+            if section == 3 {
+                TextField("Nombre o código de jugador", text: $query)
+                    .font(nunito(15)).padding(13).background(.white, in: RoundedRectangle(cornerRadius: 14))
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                if searching { ProgressView().tint(purple).frame(maxWidth: .infinity) }
+                if let failure { Text(failure).font(nunito(13)).foregroundStyle(rose) }
+                if !searching && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && results.isEmpty && failure == nil {
+                    Text("No encontramos jugadores.").font(nunito(14)).foregroundStyle(slate)
+                }
+                ForEach(results) { player in friendRow(player, status: player.friendship) }
+            } else if let data = session.friends {
+                switch section {
+                case 0:
+                    if data.friends.isEmpty { empty("Todavía no tienes amigos.") }
+                    ForEach(data.friends) { friendRow($0.player, status: Friendship(status: "friends", friendshipId: $0.id)) }
+                case 1:
+                    if data.received.isEmpty { empty("No tienes solicitudes recibidas.") }
+                    ForEach(data.received) { friendRow($0.player, status: Friendship(status: "request_received", friendshipId: $0.id)) }
+                case 2:
+                    if data.sent.isEmpty { empty("No tienes solicitudes enviadas.") }
+                    ForEach(data.sent) { friendRow($0.player, status: Friendship(status: "request_sent", friendshipId: $0.id)) }
+                default:
+                    if data.blocks.isEmpty { empty("No tienes jugadores bloqueados.") }
+                    ForEach(data.blocks, id: \.player.id) { friendRow($0.player, status: Friendship(status: "blocked", friendshipId: nil)) }
+                }
+            } else if session.friendsError == nil { ProgressView().tint(purple).frame(maxWidth: .infinity) }
+            if let failure = session.friendsError ?? session.error {
+                Text(failure).font(nunito(13)).foregroundStyle(rose)
+                Button("Reintentar") { Task { await session.refresh() } }.foregroundStyle(purple)
+            }
+        }
+        .task(id: "\(section)|\(query)|\(session.communityRevision)") {
+            let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard section == 3, !text.isEmpty else { results = []; searching = false; failure = nil; return }
+            searching = true
+            failure = nil
+            results = []
+            do {
+                try await Task.sleep(nanoseconds: 350_000_000)
+                let found = try await session.findPlayers(text)
+                if !Task.isCancelled { results = found; searching = false }
+            } catch {
+                if !Task.isCancelled { failure = (error as? APIError)?.detail ?? "No se pudo buscar jugadores."; results = []; searching = false }
+            }
         }
     }
 
+    private func empty(_ text: String) -> some View {
+        Text(text).font(nunito(14)).foregroundStyle(slate)
+    }
+
+    private func friendRow(_ player: Player, status: Friendship?) -> some View {
+        Card(radius: 18) {
+            VStack(alignment: .leading, spacing: 10) {
+                Button { open(player) } label: {
+                    HStack {
+                        Avatar(name: player.avatar, size: 46)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(player.fullName).font(nunito(15, "Black")).foregroundStyle(ink)
+                            Text("\(player.score) pts · \(player.playerCode ?? "")").font(nunito(12)).foregroundStyle(slate)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right").foregroundStyle(purple)
+                    }
+                }.buttonStyle(.plain)
+                FriendshipControls(session: session, player: player, friendship: status)
+            }.padding(13)
+        }
+    }
+}
+
+@MainActor
+private struct FriendshipControls: View {
+    @ObservedObject var session: SessionModel
+    let player: Player
+    let friendship: Friendship?
+    @State private var confirmation: FriendshipAction?
+
     var body: some View {
-        Glyph(icon.name, 62, icon.color)
-            .frame(maxWidth: .infinity)
-            .frame(height: 124)
-            .accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: 8) {
+            if let state = friendship {
+                if state.status == "request_sent" { Text("Solicitud enviada").font(nunito(12, "Black")).foregroundStyle(slate) }
+                HStack(spacing: 9) {
+                    switch state.status {
+                    case "none": action("Agregar amigo", .add)
+                    case "request_sent": action("Cancelar solicitud", .cancel)
+                    case "request_received": action("Aceptar", .accept); action("Rechazar", .reject)
+                    case "friends": action("Amigos · Eliminar", .remove)
+                    case "blocked": action("Desbloquear", .unblock)
+                    case "unavailable": Text("No disponible").font(nunito(13)).foregroundStyle(slate)
+                    default: EmptyView()
+                    }
+                    if ["none", "request_sent", "request_received", "friends"].contains(state.status) {
+                        Button { confirmation = .block } label: {
+                            Image(systemName: "ellipsis.circle").font(.system(size: 22)).foregroundStyle(purple)
+                                .frame(minWidth: 44, minHeight: 44)
+                        }.accessibilityLabel("Bloquear jugador").disabled(session.busy || player.userId == nil)
+                    }
+                }
+            }
+        }
+        .confirmationDialog(confirmation == .block ? "¿Bloquear a \(player.name)?" : "¿Eliminar a \(player.name) de tus amigos?",
+                            isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }), titleVisibility: .visible) {
+            Button(confirmation == .block ? "Bloquear" : "Eliminar", role: .destructive) {
+                if let selected = confirmation { perform(selected) }
+                confirmation = nil
+            }
+            Button("Volver", role: .cancel) { confirmation = nil }
+        }
+    }
+    private func action(_ title: String, _ item: FriendshipAction) -> some View {
+        Button {
+            if item == .remove { confirmation = item } else { perform(item) }
+        } label: {
+            Text(title).font(nunito(12, "Black")).foregroundStyle(purple)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(purple.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+        }.buttonStyle(.plain).disabled(session.busy || (["request_sent", "request_received"].contains(friendship?.status ?? "") ? friendship?.friendshipId == nil : player.userId == nil))
+    }
+    private func perform(_ action: FriendshipAction) {
+        Task { _ = await session.changeFriendship(action, player: player, id: friendship?.friendshipId) }
+    }
+}
+
+@MainActor
+private struct RivalSocialPanel: View {
+    @ObservedObject var session: SessionModel
+    let selected: Player
+    let challenge: () -> Void
+    @State private var loaded: Player?
+    @State private var failure: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let player = loaded {
+                if let count = player.friendsCount { Text("\(count) amigos").font(nunito(13, "Black")).foregroundStyle(slate) }
+                FriendshipControls(session: session, player: player, friendship: player.friendship)
+                if !["blocked", "unavailable"].contains(player.friendship?.status ?? ""), player.userId != nil {
+                    PrimaryButton(label: "Retar 1 vs 1", enabled: !session.busy, action: challenge)
+                }
+            } else if failure == nil { ProgressView().tint(purple).frame(maxWidth: .infinity) }
+            if let failure = failure ?? session.error { Text(failure).font(nunito(13)).foregroundStyle(rose) }
+        }
+        .task(id: "\(selected.uuid ?? "")|\(session.communityRevision)") {
+            do {
+                let result = try await session.friendProfile(selected)
+                if !Task.isCancelled { loaded = result; failure = nil }
+            } catch {
+                if !Task.isCancelled { loaded = nil; failure = (error as? APIError)?.detail ?? "No se pudo consultar el jugador." }
+            }
+        }
     }
 }
 
