@@ -11,7 +11,6 @@ struct EnergyBalance: Decodable, Equatable {
     let date: String
     let max: Int
     let bonus: Int?
-    var capacityLabel: String { (bonus ?? 0) > 0 ? "\(max - (bonus ?? 0)) +\(bonus ?? 0)" : String(max) }
     let available: Int
     let pending: Int
     let reserved: Int

@@ -20,6 +20,7 @@ final class SessionModel: ObservableObject {
     @Published private(set) var friendsError: String?
     @Published private(set) var communityRevision = 0
     @Published private(set) var communityNotice: CommunityNotice?
+    @Published private(set) var rewardNotices: [DuelNotice] = []
     private var revision = 0
     private var communityLoading = false
 
@@ -137,6 +138,10 @@ final class SessionModel: ObservableObject {
             let updated = try await missionResult
             if token == active && revision == generation && !Task.isCancelled {
                 if notify, let previous = missions {
+                    let previousClaims = Set(previous.all.filter { $0.status == "claimed" }.map(\.id))
+                    for mission in updated.all where mission.status == "claimed" && !previousClaims.contains(mission.id) {
+                        if let notice = DuelNotice.missionReward(mission) { rewardNotices.append(notice) }
+                    }
                     let claimable = Set(previous.all.filter { $0.status == "claimable" }.map(\.id))
                     if let new = updated.all.first(where: { $0.status == "claimable" && !claimable.contains($0.id) }) {
                         communityNotice = CommunityNotice(text: "¡Misión completada! \(new.title)", mission: true)
@@ -181,6 +186,7 @@ final class SessionModel: ObservableObject {
                 profile?.player?.score = response.player.score
                 profile?.player?.level = response.player.level
                 profile?.energy = response.energy
+                if let notice = DuelNotice.missionReward(response.mission) { rewardNotices.append(notice) }
                 communityNotice = nil
             } catch {
                 await loadCommunity(token: active)
@@ -220,6 +226,12 @@ final class SessionModel: ObservableObject {
     }
 
     func dismissCommunityNotice() { communityNotice = nil }
+
+    func takeRewardNotices() -> [DuelNotice] {
+        let pending = rewardNotices
+        rewardNotices = []
+        return pending
+    }
 
     private func communityEvent(_ event: String, type: String?) async {
         if event == "ranking.changed" {
@@ -301,6 +313,7 @@ final class SessionModel: ObservableObject {
         missionError = nil
         friendsError = nil
         communityNotice = nil
+        rewardNotices = []
     }
 
     private func run(_ action: () async throws -> Void) async {
@@ -964,8 +977,9 @@ private struct Dashboard: View {
             }
             navigation
         }
-        .onAppear { observeDuels() }
+        .onAppear { observeDuels(); observeRewards() }
         .onChange(of: noticeSnapshot) { _ in observeDuels() }
+        .onChange(of: session.rewardNotices.map(\.id)) { _ in observeRewards() }
         .onReceive(NotificationCenter.default.publisher(for: .tennisDuelsNoticeOpened)) { notification in
             if let id = notification.object as? String, let item = notices.first(where: { $0.id == id }) {
                 openNotice(item)
@@ -1006,6 +1020,10 @@ private struct Dashboard: View {
         fingerprints = previous
     }
 
+    private func observeRewards() {
+        for notice in session.takeRewardNotices() { addNotice(notice) }
+    }
+
     private func addNotice(_ notice: DuelNotice) {
         guard !notices.contains(where: { $0.id == notice.id }) else { return }
         notices.insert(notice, at: 0)
@@ -1019,6 +1037,11 @@ private struct Dashboard: View {
 
     private func openNotice(_ notice: DuelNotice) {
         if let index = notices.firstIndex(where: { $0.id == notice.id }) { notices[index].read = true }
+        if notice.isMissionReward {
+            showTab(.home)
+            progressionPage = .missions
+            return
+        }
         guard let id = notice.duelId, let duel = session.duels.first(where: { $0.id == id }) else {
             progressionPage = .notices
             return
@@ -1141,7 +1164,7 @@ private struct Dashboard: View {
                             .shadow(color: .black.opacity(0.12), radius: 3, x: 0, y: 2)
                             .overlay(alignment: .topTrailing) { notificationBadge.offset(x: 6, y: -5) }
                     }
-                    .accessibilityLabel("Notificaciones de retos")
+                    .accessibilityLabel("Notificaciones")
                     .buttonStyle(.plain)
                 }
             }
@@ -1234,11 +1257,11 @@ private struct Dashboard: View {
                         metric("PUNTOS RANK", String(player.score), "trophy", gold)
                         Rectangle().fill(purple.opacity(0.10)).frame(width: 1, height: 77)
                         Button { progressionPage = .energy } label: {
-                            metric("ENERGÍA", (session.profile?.energy).map { "\($0.available)/\($0.max)" + (($0.bonus ?? 0) > 0 ? " (+\($0.bonus ?? 0))" : "") } ?? "—", "bolt", blue)
+                            metric("ENERGÍA", (session.profile?.energy).map { "\($0.available)/\($0.max)" } ?? "—", "bolt", blue)
                         }.buttonStyle(.plain).accessibilityLabel("Ver energía")
                         Rectangle().fill(purple.opacity(0.10)).frame(width: 1, height: 77)
                         Button { missionRanked = nil; progressionPage = .missions } label: {
-                            metric("MISIONES", "Ver misiones", "calendarCheck", mint)
+                            metric("MISIONES", session.missions.map { String($0.daily.count) } ?? "—", "calendarCheck", mint)
                                 .overlay(alignment: .topTrailing) {
                                     if let count = session.missions?.claimableCount, count > 0 {
                                         Text(String(count)).font(nunito(10, "Black")).foregroundStyle(.white)
@@ -2160,7 +2183,7 @@ private struct ChallengePanel: View {
                 }
                 if let zone = energyZone {
                     if let available, let quote {
-                        Text("Energía para \(quote.date): \(available)/\(quote.max)" + ((quote.bonus ?? 0) > 0 ? " (+\(quote.bonus ?? 0))" : "") + " · \(zone.identifier)")
+                        Text("Energía para \(quote.date): \(available)/\(quote.max) · \(zone.identifier)")
                             .font(nunito(13, "Black")).foregroundStyle(blue)
                         if let cost = selectedType?.energyCost, cost > available {
                             Text("Energía insuficiente para ese día. Necesitas \(cost).")
@@ -2252,12 +2275,9 @@ private struct EnergyDetails: View {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("\(energy.available)/\(energy.max) disponibles")
                             .font(nunito(20, "Black")).foregroundStyle(blue)
-                        if (energy.bonus ?? 0) > 0 {
-                            Text("Capacidad: \(energy.capacityLabel) · bono de misiones").font(nunito(13, "Black")).foregroundStyle(mint)
-                        }
                         Text("Pendiente: \(energy.pending) · Reservada: \(energy.reserved) · Consumida: \(energy.consumed)")
                             .font(nunito(14)).foregroundStyle(slate)
-                        Text("Se renueva a medianoche (Lima). El bono vence hoy.")
+                        Text("Se renueva a medianoche (Lima).")
                             .font(nunito(13)).foregroundStyle(slate)
                     }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -2808,7 +2828,7 @@ private struct NotificationInbox: View {
                 }
             }
             if notices.isEmpty {
-                Text("Aquí verás los avisos sobre tus retos y resultados.")
+                Text("Aquí verás los avisos sobre tus retos, resultados y recompensas.")
                     .font(nunito(14)).foregroundStyle(slate)
             }
             ForEach(notices) { item in

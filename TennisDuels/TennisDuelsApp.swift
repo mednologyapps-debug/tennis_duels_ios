@@ -106,6 +106,17 @@ struct DuelNotice: Identifiable {
     let duelId: Int?
     let time = Date()
     var read = false
+    var isMissionReward: Bool { id.hasPrefix("mission-reward-") }
+
+    static func missionReward(_ mission: MissionData) -> DuelNotice? {
+        guard mission.status == "claimed" else { return nil }
+        var rewards: [String] = []
+        if mission.rewardEnergy > 0 { rewards.append("\(mission.rewardEnergy) de energía") }
+        if mission.rewardPoints > 0 { rewards.append("\(mission.rewardPoints) puntos de ranking") }
+        guard !rewards.isEmpty else { return nil }
+        return DuelNotice(id: "mission-reward-\(mission.id)", title: "¡Misión completada!",
+                          message: "Completaste «\(mission.title)». Sumaste \(rewards.joined(separator: " y ")).", duelId: nil)
+    }
 
     static let examples: [(title: String, message: String)] = [
         ("Nuevo reto", "Lucía te invitó a un duelo rankeado."),
@@ -156,7 +167,7 @@ struct DuelNotice: Identifiable {
         content.title = title
         content.body = message
         content.sound = .default
-        let demo = duelId == nil
+        let demo = duelId == nil && !isMissionReward
         let trigger = demo ? UNTimeIntervalNotificationTrigger(timeInterval: 3, repeats: false) : nil
         try? await center.add(UNNotificationRequest(identifier: id, content: content, trigger: trigger))
     }
