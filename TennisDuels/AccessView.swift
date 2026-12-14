@@ -937,14 +937,22 @@ private struct Dashboard: View {
                                     sentDate = date
                                 }
                             } else {
-                                backLink(returningToFriends ? "Volver a Amigos" : tab == .duels ? "Volver a Retos" : "Volver a Rivales") {
-                                    rival = nil
-                                    if returningToFriends { progressionPage = .friends; returningToFriends = false }
-                                }
-                                hero(selected, rank: selected.ranking)
-                                playerDetails(selected)
+                                let backTitle = returningToFriends ? "Volver a Amigos" : tab == .duels ? "Volver a Retos" : "Volver a Rivales"
                                 if selected.id != player.id {
-                                    RivalSocialPanel(session: session, selected: selected) { challengeMode = true }
+                                    RivalSocialPanel(session: session, selected: selected, backTitle: backTitle, back: {
+                                        rival = nil
+                                        if returningToFriends { progressionPage = .friends; returningToFriends = false }
+                                    }, challenge: { challengeMode = true }) {
+                                        hero(selected, rank: selected.ranking)
+                                        playerDetails(selected)
+                                    }
+                                } else {
+                                    backLink(backTitle) {
+                                        rival = nil
+                                        if returningToFriends { progressionPage = .friends; returningToFriends = false }
+                                    }
+                                    hero(selected, rank: selected.ranking)
+                                    playerDetails(selected)
                                 }
                             }
                         }
@@ -2414,67 +2422,99 @@ private struct MissionSVG: UIViewRepresentable {
 private struct FriendsCatalog: View {
     @ObservedObject var session: SessionModel
     let open: (Player) -> Void
-    @State private var section = 0
+    private enum Management: String, CaseIterable {
+        case received = "Solicitudes recibidas"
+        case sent = "Solicitudes enviadas"
+        case blocked = "Bloqueados"
+    }
+    @State private var management: Management?
     @State private var query = ""
+    @State private var lastSearch = ""
     @State private var results: [Player] = []
     @State private var searching = false
     @State private var failure: String?
-    private let labels = ["Amigos", "Recibidas", "Enviadas", "Buscar", "Bloqueados"]
+
+    private var searchingByName: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Amigos").font(nunito(26, "Black")).accessibilityAddTraits(.isHeader)
-            if let summary = session.friends?.summary {
-                Text("\(summary.friendsCount) amigos · \(summary.pendingReceived) solicitudes pendientes")
-                    .font(nunito(13)).foregroundStyle(slate)
-            }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 94), spacing: 6)], spacing: 6) {
-                ForEach(labels.indices, id: \.self) { index in
-                    Button { section = index } label: {
-                        Text(labels[index]).font(nunito(12, "Black"))
-                            .foregroundStyle(section == index ? .white : purple)
-                            .frame(maxWidth: .infinity, minHeight: 42)
-                            .background(section == index ? purple : glass, in: RoundedRectangle(cornerRadius: 12))
-                    }.buttonStyle(.plain)
+        VStack(alignment: .leading, spacing: 16) {
+            if let management {
+                HStack {
+                    Button { self.management = nil } label: {
+                        Image(systemName: "chevron.left").font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(purple).frame(width: 44, height: 44)
+                            .background(.white.opacity(0.85), in: Circle())
+                    }.buttonStyle(.plain).accessibilityLabel("Volver a Amigos")
+                    Text(management.rawValue).font(nunito(21, "Black")).accessibilityAddTraits(.isHeader)
+                }
+                managementList(management)
+            } else {
+                HStack {
+                    Text("Amigos").font(nunito(26, "Black")).accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Menu {
+                        ForEach(Management.allCases, id: \.self) { item in
+                            Button(item.rawValue) { management = item }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis").font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(purple).frame(width: 44, height: 44)
+                            .background(.white.opacity(0.86), in: Circle())
+                            .overlay(alignment: .topTrailing) {
+                                if let pending = session.friends?.summary.pendingReceived, pending > 0 {
+                                    Text(String(pending)).font(nunito(10, "Black")).foregroundStyle(.white)
+                                        .padding(5).background(rose, in: Circle()).offset(x: 3, y: -3)
+                                }
+                            }
+                    }.accessibilityLabel("Solicitudes de amistad y bloqueados")
+                }
+                HStack(spacing: 10) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(slate)
+                    TextField("Busca por nombre o código", text: $query)
+                        .font(nunito(15)).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    if !query.isEmpty {
+                        Button { query = "" } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(slate)
+                                .frame(minWidth: 34, minHeight: 36)
+                        }.buttonStyle(.plain).accessibilityLabel("Limpiar búsqueda")
+                    }
+                }.padding(.horizontal, 14).frame(minHeight: 52)
+                    .background(.white.opacity(0.92), in: RoundedRectangle(cornerRadius: 16))
+                    .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(purple.opacity(0.09), lineWidth: 1) }
+
+                if searchingByName {
+                    if searching { ProgressView().tint(purple).frame(maxWidth: .infinity) }
+                    if let failure { Text(failure).font(nunito(13)).foregroundStyle(rose) }
+                    if !searching && results.isEmpty && failure == nil {
+                        empty("No encontramos jugadores.")
+                    }
+                    playerGrid(results)
+                } else if let data = session.friends {
+                    if data.friends.isEmpty {
+                        empty("Todavía no tienes amigos.")
+                    } else {
+                        HStack {
+                            Text("Mis amigos").font(nunito(17, "Black"))
+                            Spacer()
+                            Text(String(data.summary.friendsCount)).font(nunito(13, "Black")).foregroundStyle(slate)
+                        }
+                        playerGrid(data.friends.map(\.player))
+                    }
+                } else if session.friendsError == nil {
+                    ProgressView().tint(purple).frame(maxWidth: .infinity)
                 }
             }
-            if section == 3 {
-                TextField("Nombre o código de jugador", text: $query)
-                    .font(nunito(15)).padding(13).background(.white, in: RoundedRectangle(cornerRadius: 14))
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                if searching { ProgressView().tint(purple).frame(maxWidth: .infinity) }
-                if let failure { Text(failure).font(nunito(13)).foregroundStyle(rose) }
-                if !searching && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && results.isEmpty && failure == nil {
-                    Text("No encontramos jugadores.").font(nunito(14)).foregroundStyle(slate)
-                }
-                ForEach(results) { player in friendRow(player, status: player.friendship) }
-            } else if let data = session.friends {
-                switch section {
-                case 0:
-                    if data.friends.isEmpty { empty("Todavía no tienes amigos.") }
-                    ForEach(data.friends) { friendRow($0.player, status: Friendship(status: "friends", friendshipId: $0.id)) }
-                case 1:
-                    if data.received.isEmpty { empty("No tienes solicitudes recibidas.") }
-                    ForEach(data.received) { friendRow($0.player, status: Friendship(status: "request_received", friendshipId: $0.id)) }
-                case 2:
-                    if data.sent.isEmpty { empty("No tienes solicitudes enviadas.") }
-                    ForEach(data.sent) { friendRow($0.player, status: Friendship(status: "request_sent", friendshipId: $0.id)) }
-                default:
-                    if data.blocks.isEmpty { empty("No tienes jugadores bloqueados.") }
-                    ForEach(data.blocks, id: \.player.id) { friendRow($0.player, status: Friendship(status: "blocked", friendshipId: nil)) }
-                }
-            } else if session.friendsError == nil { ProgressView().tint(purple).frame(maxWidth: .infinity) }
             if let failure = session.friendsError ?? session.error {
                 Text(failure).font(nunito(13)).foregroundStyle(rose)
                 Button("Reintentar") { Task { await session.refresh() } }.foregroundStyle(purple)
             }
         }
-        .task(id: "\(section)|\(query)|\(session.communityRevision)") {
+        .task(id: "\(management?.rawValue ?? "")|\(query)|\(session.communityRevision)") {
             let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard section == 3, !text.isEmpty else { results = []; searching = false; failure = nil; return }
-            searching = true
+            guard management == nil, !text.isEmpty else { results = []; lastSearch = ""; searching = false; failure = nil; return }
+            if lastSearch != text { results = []; lastSearch = text }
+            searching = results.isEmpty
             failure = nil
-            results = []
             do {
                 try await Task.sleep(nanoseconds: 350_000_000)
                 let found = try await session.findPlayers(text)
@@ -2489,16 +2529,48 @@ private struct FriendsCatalog: View {
         Text(text).font(nunito(14)).foregroundStyle(slate)
     }
 
+    private func playerGrid(_ players: [Player]) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 99), spacing: 10, alignment: .top)], spacing: 10) {
+            ForEach(players) { player in
+                Button { open(player) } label: {
+                    Card(radius: 18) {
+                        VStack(spacing: 7) {
+                            Art(player.figure).frame(height: 100).frame(maxWidth: .infinity)
+                                .padding(.top, 5)
+                                .background(heroGradient, in: RoundedRectangle(cornerRadius: 12))
+                            Text(player.fullName).font(nunito(12, "Black")).foregroundStyle(ink)
+                                .lineLimit(2).multilineTextAlignment(.center)
+                                .frame(maxWidth: .infinity, minHeight: 33, alignment: .top)
+                        }.padding(8).frame(maxWidth: .infinity)
+                    }
+                }.buttonStyle(.plain).accessibilityLabel("Ver perfil de \(player.fullName)")
+            }
+        }
+    }
+
+    @ViewBuilder private func managementList(_ selected: Management) -> some View {
+        if let data = session.friends {
+            switch selected {
+            case .received:
+                if data.received.isEmpty { empty("No tienes solicitudes recibidas.") }
+                ForEach(data.received) { friendRow($0.player, status: Friendship(status: "request_received", friendshipId: $0.id)) }
+            case .sent:
+                if data.sent.isEmpty { empty("No tienes solicitudes enviadas.") }
+                ForEach(data.sent) { friendRow($0.player, status: Friendship(status: "request_sent", friendshipId: $0.id)) }
+            case .blocked:
+                if data.blocks.isEmpty { empty("No tienes jugadores bloqueados.") }
+                ForEach(data.blocks, id: \.player.id) { friendRow($0.player, status: Friendship(status: "blocked", friendshipId: nil)) }
+            }
+        } else if session.friendsError == nil { ProgressView().tint(purple).frame(maxWidth: .infinity) }
+    }
+
     private func friendRow(_ player: Player, status: Friendship?) -> some View {
         Card(radius: 18) {
             VStack(alignment: .leading, spacing: 10) {
                 Button { open(player) } label: {
                     HStack {
-                        Avatar(name: player.avatar, size: 46)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(player.fullName).font(nunito(15, "Black")).foregroundStyle(ink)
-                            Text("\(player.score) pts · \(player.playerCode ?? "")").font(nunito(12)).foregroundStyle(slate)
-                        }
+                        Avatar(name: player.avatar, size: 44)
+                        Text(player.fullName).font(nunito(15, "Black")).foregroundStyle(ink)
                         Spacer()
                         Image(systemName: "chevron.right").foregroundStyle(purple)
                     }
@@ -2563,23 +2635,126 @@ private struct FriendshipControls: View {
 }
 
 @MainActor
-private struct RivalSocialPanel: View {
+private struct ProfileFriendshipButton: View {
+    @ObservedObject var session: SessionModel
+    let player: Player
+    let state: Friendship
+    @State private var confirmation: FriendshipAction?
+
+    private var symbol: String {
+        switch state.status {
+        case "friends": return "checkmark"
+        case "request_sent": return "clock"
+        case "request_received": return "person.badge.plus"
+        case "blocked", "unavailable": return "lock"
+        default: return "plus"
+        }
+    }
+
+    private var title: String {
+        switch state.status {
+        case "friends": return "Amigos"
+        case "request_sent": return "Solicitud enviada"
+        case "request_received": return "Solicitud recibida"
+        case "blocked": return "Desbloquear"
+        case "unavailable": return "No disponible"
+        default: return "Agregar amigo"
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if state.status == "none" {
+                Button { perform(.add) } label: { circle(symbol, filled: true) }
+                    .buttonStyle(.plain).disabled(session.busy || player.userId == nil)
+                    .accessibilityLabel(title)
+                Menu {
+                    Button("Bloquear", role: .destructive) { confirmation = .block }
+                } label: { circle("ellipsis", filled: false) }
+                    .disabled(session.busy || player.userId == nil).accessibilityLabel("Más opciones")
+            } else if state.status == "unavailable" {
+                circle(symbol, filled: false).accessibilityLabel(title)
+            } else if state.status != "self" {
+                Menu {
+                    switch state.status {
+                    case "friends":
+                        Button("Eliminar amigo", role: .destructive) { confirmation = .remove }
+                            .disabled(player.userId == nil)
+                    case "request_sent":
+                        Button("Cancelar solicitud") { perform(.cancel) }.disabled(state.friendshipId == nil)
+                    case "request_received":
+                        Button("Aceptar solicitud") { perform(.accept) }.disabled(state.friendshipId == nil)
+                        Button("Rechazar solicitud", role: .destructive) { perform(.reject) }.disabled(state.friendshipId == nil)
+                    case "blocked":
+                        Button("Desbloquear") { perform(.unblock) }.disabled(player.userId == nil)
+                    default: EmptyView()
+                    }
+                    if ["friends", "request_sent", "request_received"].contains(state.status) {
+                        Button("Bloquear", role: .destructive) { confirmation = .block }.disabled(player.userId == nil)
+                    }
+                } label: { circle(symbol, filled: state.status == "friends" || state.status == "request_received") }
+                    .disabled(session.busy).accessibilityLabel(title)
+            }
+        }
+        .confirmationDialog(confirmation == .block ? "¿Bloquear a \(player.name)?" : "¿Eliminar a \(player.name) de tus amigos?",
+                            isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }), titleVisibility: .visible) {
+            Button(confirmation == .block ? "Bloquear" : "Eliminar", role: .destructive) {
+                if let selected = confirmation { perform(selected) }
+                confirmation = nil
+            }
+            Button("Volver", role: .cancel) { confirmation = nil }
+        }
+    }
+
+    private func circle(_ icon: String, filled: Bool) -> some View {
+        Image(systemName: icon).font(.system(size: 18, weight: .semibold))
+            .foregroundStyle(filled ? .white : purple)
+            .frame(width: 44, height: 44)
+            .background(filled ? purple : .white.opacity(0.9), in: Circle())
+    }
+
+    private func perform(_ action: FriendshipAction) {
+        Task { _ = await session.changeFriendship(action, player: player, id: state.friendshipId) }
+    }
+}
+
+@MainActor
+private struct RivalSocialPanel<Content: View>: View {
     @ObservedObject var session: SessionModel
     let selected: Player
+    let backTitle: String
+    let back: () -> Void
     let challenge: () -> Void
+    @ViewBuilder var content: Content
     @State private var loaded: Player?
     @State private var failure: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if let player = loaded {
-                if let count = player.friendsCount { Text("\(count) amigos").font(nunito(13, "Black")).foregroundStyle(slate) }
-                FriendshipControls(session: session, player: player, friendship: player.friendship)
-                if !["blocked", "unavailable"].contains(player.friendship?.status ?? ""), player.userId != nil {
-                    PrimaryButton(label: "Retar 1 vs 1", enabled: !session.busy, action: challenge)
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 8) {
+                backLink(backTitle, action: back)
+                Spacer(minLength: 4)
+                if let player = loaded, let friendship = player.friendship {
+                    ProfileFriendshipButton(session: session, player: player, state: friendship)
+                } else if loaded == nil && failure == nil {
+                    ProgressView().tint(purple).frame(width: 44, height: 44)
                 }
-            } else if failure == nil { ProgressView().tint(purple).frame(maxWidth: .infinity) }
+            }
+            if let player = loaded, player.friendsCount != nil || ["request_sent", "request_received"].contains(player.friendship?.status ?? "") {
+                HStack(spacing: 6) {
+                    if let count = player.friendsCount { Text("\(count) amigos").font(nunito(12)).foregroundStyle(slate) }
+                    if player.friendship?.status == "request_sent" {
+                        Text("Solicitud enviada").font(nunito(12, "Black")).foregroundStyle(purple)
+                    } else if player.friendship?.status == "request_received" {
+                        Text("Solicitud recibida").font(nunito(12, "Black")).foregroundStyle(purple)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .trailing)
+            }
             if let failure = failure ?? session.error { Text(failure).font(nunito(13)).foregroundStyle(rose) }
+            content
+            if let player = loaded, !["blocked", "unavailable"].contains(player.friendship?.status ?? ""), player.userId != nil {
+                PrimaryButton(label: "Retar 1 vs 1", enabled: !session.busy, action: challenge)
+            }
         }
         .task(id: "\(selected.uuid ?? "")|\(session.communityRevision)") {
             do {
