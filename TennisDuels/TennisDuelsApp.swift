@@ -13,8 +13,69 @@ struct TennisDuelsApp: App {
     var body: some Scene {
         WindowGroup {
             AccessView()
+                .background(KeyboardDismissalHost().allowsHitTesting(false))
                 .tint(Color(red: 0.43, green: 0.16, blue: 0.85))
         }
+    }
+}
+
+// The passive window gesture observes taps without taking them away from SwiftUI controls.
+private struct KeyboardDismissalHost: UIViewRepresentable {
+    func makeUIView(context: Context) -> KeyboardDismissalView { KeyboardDismissalView() }
+    func updateUIView(_ uiView: KeyboardDismissalView, context: Context) {}
+    static func dismantleUIView(_ uiView: KeyboardDismissalView, coordinator: ()) {
+        uiView.detach()
+    }
+}
+
+private final class KeyboardDismissalView: UIView, UIGestureRecognizerDelegate {
+    private weak var attachedWindow: UIWindow?
+    private lazy var tap = UITapGestureRecognizer(target: self, action: #selector(dismissKeyboard))
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard attachedWindow !== window else { return }
+        detach()
+        guard let window else { return }
+        tap.cancelsTouchesInView = false
+        tap.delaysTouchesBegan = false
+        tap.delaysTouchesEnded = false
+        tap.delegate = self
+        window.addGestureRecognizer(tap)
+        attachedWindow = window
+    }
+
+    func detach() {
+        attachedWindow?.removeGestureRecognizer(tap)
+        attachedWindow = nil
+    }
+
+    @objc private func dismissKeyboard() {
+        attachedWindow?.endEditing(true)
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard let window = attachedWindow else { return false }
+        // Keep focus while selecting, editing or moving between text inputs.
+        var view = touch.view
+        while let current = view {
+            if current is UITextInput { return false }
+            view = current.superview
+        }
+        return !containsTextInput(at: touch.location(in: window), in: window, window: window)
+    }
+
+    private func containsTextInput(at point: CGPoint, in view: UIView, window: UIWindow) -> Bool {
+        guard !view.isHidden, view.alpha > 0.01, view.isUserInteractionEnabled else { return false }
+        let inside = view.bounds.contains(view.convert(point, from: window))
+        if inside, view is UITextInput { return true }
+        if !inside && view.clipsToBounds { return false }
+        return view.subviews.contains { containsTextInput(at: point, in: $0, window: window) }
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        true
     }
 }
 
