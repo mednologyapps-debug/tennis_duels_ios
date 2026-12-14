@@ -890,11 +890,11 @@ private struct Dashboard: View {
                 .allowsHitTesting(!showingDetail)
                 .accessibilityHidden(showingDetail)
 
-                if let progressionPage {
+                if let activePage = progressionPage {
                     ScrollView {
                         page {
-                            backLink(progressionPage == .notices ? "Volver" : "Volver a Inicio") { self.progressionPage = nil }
-                            switch progressionPage {
+                            backLink(activePage == .notices ? "Volver" : "Volver a Inicio") { self.progressionPage = nil }
+                            switch activePage {
                             case .energy: EnergyDetails(session: session)
                             case .missions:
                                 MissionCatalog(session: session, openActivity: openMissionActivity)
@@ -912,10 +912,10 @@ private struct Dashboard: View {
                         }
                     }
                     .refreshable {
-                        if progressionPage == .energy { await session.refreshEnergy() }
+                        if activePage == .energy { await session.refreshEnergy() }
                         else { await session.refresh() }
                     }
-                    .id(progressionPage)
+                    .id(activePage)
                 } else if let duel = reporting {
                     ScrollView {
                         page {
@@ -2283,7 +2283,7 @@ private struct MissionCatalog: View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Misiones").font(nunito(26, "Black")).accessibilityAddTraits(.isHeader)
             HStack(spacing: 4) {
-                ForEach(labels.indices, id: .self) { index in
+                ForEach(labels.indices, id: \.self) { index in
                     Button { board = index } label: {
                         Text(labels[index]).font(nunito(13, "Black"))
                             .foregroundStyle(board == index ? purple : slate)
@@ -2429,7 +2429,7 @@ private struct FriendsCatalog: View {
                     .font(nunito(13)).foregroundStyle(slate)
             }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 94), spacing: 6)], spacing: 6) {
-                ForEach(labels.indices, id: .self) { index in
+                ForEach(labels.indices, id: \.self) { index in
                     Button { section = index } label: {
                         Text(labels[index]).font(nunito(12, "Black"))
                             .foregroundStyle(section == index ? .white : purple)
